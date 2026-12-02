@@ -76,6 +76,8 @@ TOURIST_TYPES: dict[str, float] = {
     "waterfall": 0.9,
     "lake": 0.75,
     "cave": 0.85,
+    "market": 0.65,
+    "marketplace": 0.65,
 }
 
 # Google types that are purely commercial — penalized for attraction slots
@@ -91,7 +93,7 @@ COMMERCIAL_TYPES: set[str] = {
     "laundry", "gym", "beauty_salon", "hair_salon", "spa",
 }
 
-# Types included in attraction search (passed to includedTypes / textQuery context)
+# Types included in attraction search (strictly valid Google Places API New Table A types)
 ATTRACTION_INCLUDED_TYPES: list[str] = [
     "tourist_attraction",
     "historical_landmark",
@@ -99,12 +101,13 @@ ATTRACTION_INCLUDED_TYPES: list[str] = [
     "hindu_temple",
     "mosque",
     "church",
-    "jain_temple",
     "buddhist_temple",
-    "place_of_worship",
     "art_gallery",
     "national_park",
     "park",
+    "botanical_garden",
+    "beach",
+    "observation_deck",
     "zoo",
     "aquarium",
     "amusement_park",
@@ -188,9 +191,15 @@ async def _post_with_retry(
                 await asyncio.sleep(wait)
                 continue
 
+            err_detail = ""
+            if resp.status_code == 400:
+                try:
+                    err_detail = resp.text[:250]
+                except Exception:
+                    err_detail = ""
             logger.warning(
-                "GooglePlaces non-retryable HTTP %s url=%s latency_ms=%d",
-                resp.status_code, url, latency_ms,
+                "GooglePlaces non-retryable HTTP %s url=%s latency_ms=%d detail=%r",
+                resp.status_code, url, latency_ms, err_detail,
             )
             return None
 
@@ -551,11 +560,14 @@ class GooglePlacesProvider(PlaceProvider):
         lon: float,
         destination: str,
         interests: list[str] | None = None,
-        radius_m: int = 15000,
+        radius_m: int = 25000,
+        seed_queries: list[str] | None = None,
     ) -> list[PlaceCandidate]:
         """
-        Retrieve a diverse set of real attractions across multiple tourist
-        categories concurrently and deduplicate by place_id.
+        Retrieve a diverse set of real attractions across all major tourist
+        categories concurrently (strict Table A includedTypes + targeted text
+        searches + optional Destination Intelligence seed queries) and deduplicate
+        by place_id.
         """
         if not self._check_key("search_multi_category_attractions"):
             return []
@@ -565,49 +577,79 @@ class GooglePlacesProvider(PlaceProvider):
             "cultural_center", "art_gallery",
         ]
         heritage_temple_types = [
-            "hindu_temple", "mosque", "church", "jain_temple",
-            "buddhist_temple", "place_of_worship", "performing_arts_theater",
+            "hindu_temple", "mosque", "church", "buddhist_temple",
+            "performing_arts_theater",
         ]
         nature_park_types = [
-            "national_park", "park", "zoo", "aquarium", "amusement_park",
+            "national_park", "park", "botanical_garden",
+            "zoo", "aquarium", "amusement_park",
         ]
+        coastal_viewpoint_types = [
+            "beach", "observation_deck",
+        ]
+        shopping_market_types = [
+            "market", "shopping_mall",
+        ]
+
+        eff_radius = max(radius_m, 25000)
+        wide_radius = min(35000, max(radius_m, 30000))
 
         tasks = [
             self.search_attractions(
                 lat=lat, lon=lon,
                 query=f"tourist attractions landmarks museums in {destination}",
-                radius_m=radius_m, limit=20,
+                radius_m=eff_radius, limit=20,
                 included_types=landmarks_culture_types,
             ),
             self.search_attractions(
                 lat=lat, lon=lon,
                 query=f"temples cultural heritage sites in {destination}",
-                radius_m=radius_m, limit=15,
+                radius_m=wide_radius, limit=15,
                 included_types=heritage_temple_types,
             ),
             self.search_attractions(
                 lat=lat, lon=lon,
-                query=f"parks gardens nature wildlife in {destination}",
-                radius_m=max(radius_m, 18000), limit=15,
+                query=f"parks gardens nature wildlife adventure in {destination}",
+                radius_m=wide_radius, limit=15,
                 included_types=nature_park_types,
             ),
-            self.search_attractions_by_text(
+            self.search_attractions(
                 lat=lat, lon=lon,
                 query=f"beaches viewpoints scenic spots in {destination}",
-                radius_m=max(radius_m, 20000), limit=15,
+                radius_m=wide_radius, limit=15,
+                included_types=coastal_viewpoint_types,
+            ),
+            self.search_attractions(
+                lat=lat, lon=lon,
+                query=f"local markets shopping areas in {destination}",
+                radius_m=min(eff_radius, 20000), limit=10,
+                included_types=shopping_market_types,
             ),
             self.search_attractions_by_text(
                 lat=lat, lon=lon,
-                query=f"historical monuments forts palaces local markets in {destination}",
-                radius_m=radius_m, limit=15,
+                query=f"famous tourist attractions historical monuments forts beaches in {destination}",
+                radius_m=wide_radius, limit=20,
+            ),
+            self.search_attractions_by_text(
+                lat=lat, lon=lon,
+                query=f"museums viewpoints parks religious temples cultural attractions in {destination}",
+                radius_m=wide_radius, limit=20,
             ),
         ]
         if interests:
             tasks.append(
                 self.search_attractions_by_text(
                     lat=lat, lon=lon,
-                    query=f"{', '.join(interests[:3])} attractions in {destination}",
-                    radius_m=radius_m, limit=15,
+                    query=f"{', '.join(interests[:3])} attractions local experiences in {destination}",
+                    radius_m=eff_radius, limit=15,
+                )
+            )
+        for seed in (seed_queries or [])[:6]:
+            tasks.append(
+                self.search_attractions_by_text(
+                    lat=lat, lon=lon,
+                    query=f"{seed} {destination}",
+                    radius_m=wide_radius, limit=5,
                 )
             )
 

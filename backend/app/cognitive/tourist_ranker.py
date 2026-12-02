@@ -20,6 +20,10 @@ import logging
 import math
 from typing import Any
 
+from app.cognitive.destination_intelligence import (
+    is_noise_place,
+    is_snack_kiosk_for_main_meal,
+)
 from app.cognitive.place_consistency import is_food_place, classify_place_category
 from app.integrations.google_places_provider import TOURIST_TYPES, COMMERCIAL_TYPES
 from app.integrations.place_provider import PlaceCandidate
@@ -48,7 +52,10 @@ _PREFERENCE_TYPE_MAP: dict[str, list[str]] = {
     "nature": ["national_park", "park", "wildlife_refuge", "nature_preserve", "garden", "botanical_garden", "waterfall", "lake"],
     "heritage": ["historical_landmark", "museum", "ruins", "fort", "palace"],
     "art": ["art_gallery", "museum", "cultural_center", "performing_arts_theater"],
-    "culture": ["cultural_center", "museum", "art_gallery", "historical_landmark"],
+    "culture": [
+        "cultural_center", "museum", "art_gallery", "historical_landmark",
+        "hindu_temple", "buddhist_temple", "mosque", "church",
+    ],
     "wildlife": ["zoo", "aquarium", "wildlife_refuge", "national_park"],
     "adventure": ["amusement_park", "national_park", "park"],
     "architecture": ["historical_landmark", "palace", "fort", "church", "mosque"],
@@ -87,24 +94,28 @@ def _is_commercial(types: list[str]) -> bool:
     return False
 
 
-def _rating_score(rating: float | None, user_ratings_total: int | None) -> float:
+def _rating_score(
+    rating: float | None,
+    user_ratings_total: int | None,
+    *,
+    source: str = "google",
+) -> float:
     """
-    Combined rating quality score.
-    rating: 0–5 → normalized to 0–1
-    user_ratings_total: log-normalized popularity signal
-    Returns 0.5 (neutral) when data is unavailable.
+    Combined importance + rating + popularity quality score.
+    Never picks solely on raw rating (balances review volume vs score).
+    Unrated Geoapify OSM nodes score lower (0.28) than verified Google ratings.
     """
     if rating is None:
-        return 0.5  # neutral — don't penalize missing data
+        return 0.28 if source == "geoapify" else 0.45
     rating_norm = rating / 5.0
 
-    # Popularity boost from review count (diminishing returns)
+    # Popularity boost from review count (iconic 10k-50k+ review landmarks score highest)
     if user_ratings_total and user_ratings_total > 0:
-        pop_norm = min(1.0, math.log10(user_ratings_total + 1) / 4.0)  # 10k+ reviews → 1.0
+        pop_norm = min(1.0, math.log10(user_ratings_total + 1) / 4.2)
     else:
-        pop_norm = 0.3  # has a rating but no count → slight signal
+        pop_norm = 0.25
 
-    return 0.65 * rating_norm + 0.35 * pop_norm
+    return 0.55 * rating_norm + 0.45 * pop_norm
 
 
 def _preference_match(types: list[str], preferences: list[str]) -> float:
@@ -238,11 +249,15 @@ class TouristRanker:
         used = used_place_ids or set()
         disliked_names = {d.lower().strip() for d in (disliked_places or set()) if d}
         disliked_cats = {d.lower().strip() for d in (disliked_categories or set()) if d}
-        is_shopping_slot = "shopping" in (slot_intent or "").lower() or "market" in (place_query or slot_intent or "").lower()
+        q_all_low = f"{slot_intent} {place_query}".lower()
+        is_shopping_slot = any(
+            w in q_all_low for w in ("shopping", "market", "bazaar", "bazar", "mall")
+        )
 
         scored = []
+        is_comm_flag = False
         for c in candidates:
-            # Closed venues or restaurants never qualify for attraction slots
+            # Closed venues, restaurants, or non-tourist noise never qualify for attractions
             if c.business_status in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
                 c.tourist_relevance = 0.0
                 scored.append(c)
@@ -251,30 +266,54 @@ class TouristRanker:
                 c.tourist_relevance = 0.0
                 scored.append(c)
                 continue
+            noise, _ = is_noise_place(
+                c.name,
+                c.types,
+                source=c.source,
+                rating=c.rating,
+                user_ratings_total=c.user_ratings_total,
+            )
+            if noise:
+                c.tourist_relevance = 0.0
+                scored.append(c)
+                continue
 
             tourist_type = _tourist_type_score(c.types)
-            # Recognize Geoapify 'sights' type cleanly when not commercial/food
-            if tourist_type == 0.0 and any(t.lower() in ("sights", "heritage", "cultural") for t in c.types):
-                tourist_type = 0.7
+            # Recognize Geoapify types only when clearly tourist/park/museum/beach
+            if tourist_type == 0.0 and any(t.lower() in ("heritage", "cultural", "sights") for t in c.types):
+                tourist_type = 0.55 if c.source == "geoapify" else 0.70
             if is_shopping_slot and any(t.lower() in ("shopping_mall", "market", "marketplace") for t in c.types):
                 tourist_type = max(tourist_type, 0.75)
 
-            rating = _rating_score(c.rating, c.user_ratings_total)
+            rating = _rating_score(c.rating, c.user_ratings_total, source=c.source)
             pref = _preference_match(c.types, prefs)
-            intent = _intent_match(c.types, slot_intent, place_query=place_query, candidate_name=c.name)
+            name_match_score = _query_name_match(c.name, place_query or slot_intent)
+            intent = max(
+                _intent_match(c.types, slot_intent, place_query=place_query, candidate_name=c.name),
+                name_match_score,
+            )
 
             effective_dist_m = c.distance_m
+            dist_scale_m = max(radius_m, 25000)
             if anchor_lat is not None and anchor_lon is not None and c.lat and c.lon:
                 effective_dist_m = _haversine_m(anchor_lat, anchor_lon, c.lat, c.lon)
-            dist = _distance_score(effective_dist_m, radius_m)
+                dist_scale_m = min(max(radius_m, 12000), 20000)
+            dist = _distance_score(effective_dist_m, dist_scale_m)
 
             score = (
-                0.28 * tourist_type
-                + 0.24 * rating
+                0.30 * tourist_type
+                + 0.26 * rating
                 + 0.18 * pref
                 + 0.18 * intent
-                + 0.12 * dist
+                + 0.08 * dist
             )
+            if name_match_score >= 0.65:
+                score += 0.25
+
+            # Google primary authority bonus when non-commercial and rated
+            is_comm_flag = not is_shopping_slot and _is_commercial(c.types)
+            if c.source == "google" and not is_comm_flag and c.rating is not None:
+                score += 0.10
 
             # Weather suitability adjustment
             types_set = {t.lower() for t in c.types}
@@ -290,7 +329,7 @@ class TouristRanker:
             elif budget_tier == "luxury" and c.rating is not None and c.rating >= 4.4:
                 score += 0.05
 
-            if not is_shopping_slot and _is_commercial(c.types):
+            if is_comm_flag:
                 score -= COMMERCIAL_PENALTY
                 logger.debug(
                     "tourist_ranker commercial_penalty place=%r types=%s score_before=%.2f",
@@ -361,7 +400,15 @@ class TouristRanker:
 
         scored = []
         for c in candidates:
-            rating = _rating_score(c.rating, c.user_ratings_total)
+            noise, _ = is_noise_place(
+                c.name, c.types, source=c.source, rating=c.rating, user_ratings_total=c.user_ratings_total
+            )
+            if noise or c.business_status in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
+                c.tourist_relevance = 0.0
+                scored.append(c)
+                continue
+
+            rating = _rating_score(c.rating, c.user_ratings_total, source=c.source)
             cu = cuisine_match(c.name)
             mm = meal_match(c.types)
             dist = _distance_score(c.distance_m, radius_m)
@@ -372,6 +419,10 @@ class TouristRanker:
                 + 0.25 * mm
                 + 0.15 * dist
             )
+            if c.source == "google" and c.rating is not None:
+                score += 0.08
+            if is_snack_kiosk_for_main_meal(c.name, meal_type, food_query):
+                score -= 0.55
             if c.place_id in used:
                 score -= DUPLICATE_PENALTY
 

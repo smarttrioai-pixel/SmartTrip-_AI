@@ -362,6 +362,7 @@ class SCIFOrchestrator:
             if self._place_enrichment is None:
                 return None
             try:
+                bbox = (nav_output.details or {}).get("boundingbox") if nav_output and nav_output.details else None
                 return await asyncio.wait_for(
                     self._place_enrichment.retrieve_destination_candidates(
                         destination=destination,
@@ -370,6 +371,7 @@ class SCIFOrchestrator:
                         interests=list(dict.fromkeys(list(interests) + ctx.profile_interests)),
                         food_preference=ctx.food_preference,
                         num_days=num_days,
+                        boundingbox=bbox,
                     ),
                     timeout=_AGENT_TIMEOUT,
                 )
@@ -419,6 +421,9 @@ class SCIFOrchestrator:
             ctx.places_provider_used = str(places_res.get("provider_used", "none"))
             ctx.places_fallback_used = bool(places_res.get("fallback_used", False))
             ctx.places_fallback_reason = str(places_res.get("fallback_reason", ""))
+            ctx.destination_bounds = dict(places_res.get("bounds") or {})
+            ctx.destination_coverage = dict(places_res.get("coverage") or {})
+            ctx.geo_clusters = list(places_res.get("clusters") or [])
 
             total_places = len(ctx.candidate_attractions) + len(ctx.candidate_restaurants)
             places_status = "ok" if total_places > 0 else "unavailable"

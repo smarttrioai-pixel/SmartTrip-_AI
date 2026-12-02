@@ -118,6 +118,7 @@ class NavigationAgent:
                 "lon": lon,
                 "destination": destination,
                 "transport": transport,
+                "boundingbox": geocode_result.get("boundingbox") if geocode_result else None,
             },
         )
 

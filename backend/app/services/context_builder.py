@@ -331,7 +331,20 @@ class ContextBuilder:
             for c in all_constraints:
                 lines.append(f"  CONSTRAINT: {c}")
 
-        # --- 4. Verified Candidate Places (pre-retrieved from Places API) ---
+        # --- 4. Geographical Clusters & Verified Candidate Places ---
+        geo_clusters = getattr(ctx, "geo_clusters", None) or []
+        if geo_clusters:
+            lines.append("")
+            lines.append("=== GEOGRAPHICAL CLUSTERS (assign one corridor/area per day to minimize travel) ===")
+            for cl in geo_clusters[:6]:
+                if not isinstance(cl, dict):
+                    continue
+                places_preview = ", ".join(cl.get("places", [])[:6])
+                if places_preview:
+                    lines.append(
+                        f"  Day {cl.get('suggested_day', 1)} suggestion [{cl.get('label', 'Zone')}]: {places_preview}"
+                    )
+
         cand_attractions = getattr(ctx, "candidate_attractions", None) or []
         cand_restaurants = getattr(ctx, "candidate_restaurants", None) or []
         if cand_attractions or cand_restaurants:
@@ -341,7 +354,7 @@ class ContextBuilder:
                 f"=== VERIFIED CANDIDATE PLACES (from {places_provider} \u2014 "
                 "prefer these real places for place_query / food_query) ==="
             )
-            attr_show_limit = min(25, max(12, getattr(ctx, "num_days", 1) * 7))
+            attr_show_limit = min(30, max(12, getattr(ctx, "num_days", 1) * 7))
             for p in cand_attractions[:attr_show_limit]:
                 if not isinstance(p, dict):
                     continue

@@ -2,6 +2,11 @@ import logging
 import asyncio
 from typing import Any
 
+from app.cognitive.destination_intelligence import (
+    is_noise_place,
+    is_snack_kiosk_for_main_meal,
+)
+from app.cognitive.place_consistency import is_food_place
 from app.schemas.trip import ActivityAlternative
 from app.cognitive.recommendation_engine import RecommendationEngine
 from app.cognitive.memory_engine import MemoryEngine
@@ -133,6 +138,9 @@ class AlternativeRecommendationService:
                     c_lon = c.get("lon") if c.get("lon") is not None else lon
                     rating = c.get("rating")
                     price_level = c.get("price_level")
+                    c_types = c.get("types") or [cat.split(".")[-1] for cat in c.get("categories", [])]
+                    c_source = c.get("source") or "geoapify"
+                    c_reviews = c.get("user_ratings_total")
                 else:
                     place_id = getattr(c, "place_id", None)
                     name = getattr(c, "name", None) or ""
@@ -143,16 +151,28 @@ class AlternativeRecommendationService:
                     c_lon = getattr(c, "lon", None) if getattr(c, "lon", None) is not None else lon
                     rating = getattr(c, "rating", None)
                     price_level = getattr(c, "price_level", None)
+                    c_types = list(getattr(c, "types", None) or [])
+                    c_source = getattr(c, "source", "google")
+                    c_reviews = getattr(c, "user_ratings_total", None)
 
                 if not place_id or not name:
                     continue
 
-                # 4. Filter: exclude current activity, closed places, too far
+                # 4. Filter: exclude current activity, closed places, noise, food-in-sights, too far
                 if place_id == current_place_id or name.lower() == title.lower():
                     continue
                 if status == "CLOSED_PERMANENTLY" or status == "CLOSED_TEMPORARILY":
                     continue
-                if dist and dist > 15000:
+                if dist and dist > 25000:
+                    continue
+                noise, _ = is_noise_place(
+                    name, c_types, source=c_source, rating=rating, user_ratings_total=c_reviews
+                )
+                if noise:
+                    continue
+                if not is_meal and is_food_place(c_types, place_name=name):
+                    continue
+                if is_meal and is_snack_kiosk_for_main_meal(name, activity.get("meal_type")):
                     continue
 
                 act_dict = {

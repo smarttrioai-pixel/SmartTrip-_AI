@@ -98,11 +98,13 @@ from app.cognitive.live_context import (
 )
 from app.cognitive.live_context_engine import LiveContextEngine
 from app.cognitive.memory_engine import MemoryEngine
+from app.cognitive.destination_intelligence import are_near_duplicate_places
 from app.cognitive.place_consistency import (
     PlaceConsistencyValidator,
     classify_place_category,
     get_place_consistency_validator,
 )
+from app.integrations.place_provider import PlaceCandidate
 from app.cognitive.recommendation_engine import RecommendationEngine
 from app.cognitive.remap_engine import ReMAPEngine
 from app.cognitive.risk_assessment_engine import RiskAssessmentEngine
@@ -251,16 +253,35 @@ def _validate_and_space_day_schedule(days: list[dict], destination: str) -> list
       4. Ensure strictly ascending, non-overlapping activity times when possible.
     """
     seen_attraction_ids: set[str] = set()
+    seen_attr_objs: list[PlaceCandidate] = []
     for day in days:
         deduped: list[dict] = []
         for act in day.get("activities", []):
             cat = str(act.get("category") or "").lower()
             pid = act.get("place_id") or (act.get("place_enrichment") or {}).get("source_id")
-            if pid and cat != "meal":
-                if pid in seen_attraction_ids:
+            if cat != "meal":
+                if pid and pid in seen_attraction_ids:
                     logger.info("DEDUP_CROSS_DAY removed duplicate place_id=%s title=%r", pid, act.get("title"))
                     continue
-                seen_attraction_ids.add(pid)
+                enr = act.get("place_enrichment") or {}
+                c_lat = enr.get("lat")
+                c_lon = enr.get("lon")
+                title = str(act.get("title") or "")
+                if title and c_lat is not None and c_lon is not None:
+                    cand_obj = PlaceCandidate(
+                        place_id=str(pid or ""),
+                        name=title,
+                        lat=float(c_lat),
+                        lon=float(c_lon),
+                        types=list(act.get("place_types") or []),
+                        source=str(act.get("place_provider") or "google"),
+                    )
+                    if any(are_near_duplicate_places(cand_obj, prev) for prev in seen_attr_objs):
+                        logger.info("DEDUP_SIBLING_ATTRACTION removed near-duplicate title=%r", title)
+                        continue
+                    seen_attr_objs.append(cand_obj)
+                if pid:
+                    seen_attraction_ids.add(pid)
             deduped.append(act)
         day["activities"] = deduped
 
@@ -531,6 +552,7 @@ class PlanningEngine:
         # ----------------------------------------------------------------
         t_enrich = time.monotonic()
         used_place_ids: set[str] = set()
+        used_candidates: list[PlaceCandidate] = []
 
         # Stats for cognitive trace
         _provider_stats: dict[str, int] = {
@@ -680,6 +702,7 @@ class PlanningEngine:
                     meal_type=meal_type,
                     food_query=food_query,
                     used_place_ids=used_place_ids,
+                    used_candidates=used_candidates,
                     user_preferences=user_prefs,
                     anchor_lat=anchor_lat,
                     anchor_lon=anchor_lon,
@@ -711,7 +734,8 @@ class PlanningEngine:
 
                 source_id = enriched.get("source_id") or enriched.get("place_id")
                 provider = enriched.get("provider_used", enriched.get("source", "unknown"))
-                activity["verified"] = True
+                is_verified_flag = bool(enriched.get("verified", True))
+                activity["verified"] = is_verified_flag
                 activity["place_provider"] = provider
                 activity["place_id"] = source_id
                 activity["rating"] = enriched.get("rating")
@@ -751,8 +775,17 @@ class PlanningEngine:
 
                 if source_id:
                     used_place_ids.add(source_id)
-
                 if not is_meal and enriched.get("lat") is not None and enriched.get("lon") is not None:
+                    used_candidates.append(
+                        PlaceCandidate(
+                            place_id=str(source_id or ""),
+                            name=str(enriched["matched_place_name"]),
+                            lat=float(enriched["lat"]),
+                            lon=float(enriched["lon"]),
+                            types=list(enriched.get("place_types") or []),
+                            source=str(provider),
+                        )
+                    )
                     day_anchors[day_idx] = (float(enriched["lat"]), float(enriched["lon"]))
 
                 if "google" in provider:
@@ -763,7 +796,15 @@ class PlanningEngine:
                     _provider_stats["restaurants_found"] += 1
                 else:
                     _provider_stats["attractions_found"] += 1
-                _provider_stats["verified"] += 1
+                if is_verified_flag:
+                    _provider_stats["verified"] += 1
+                else:
+                    _provider_stats["rejected"] += 1
+                    _rejection_reasons.append({
+                        "slot_intent": slot_intent,
+                        "decision": "warn_unverified",
+                        "reason": str(enriched.get("verification_warning") or "unverified_provider_result"),
+                    })
 
             elif enriched is None:
                 activity["verified"] = False
@@ -1017,12 +1058,38 @@ class PlanningEngine:
             if fallback_reasons_seen
             else getattr(planning_ctx, "places_fallback_reason", "")
         )
+        # Reconcile final destination coverage telemetry
+        selected_attractions: list[dict] = []
+        selected_ids: set[str] = set()
+        final_cat_dist: dict[str, int] = {}
+        for day in days:
+            for act in day.get("activities", []):
+                cat_low = str(act.get("category") or "other").lower()
+                final_cat_dist[cat_low] = final_cat_dist.get(cat_low, 0) + 1
+                if cat_low != "meal" and act.get("verified") is True:
+                    selected_attractions.append(act)
+                    if act.get("place_id"):
+                        selected_ids.add(str(act["place_id"]))
+
+        coverage_dict = dict(getattr(planning_ctx, "destination_coverage", {}) or {})
+        pre_pool_all = list(getattr(planning_ctx, "candidate_attractions", []) or [])
+        omitted_list = [
+            {"name": str(c.get("name") or ""), "reason": "time_or_day_capacity_limit"}
+            for c in pre_pool_all
+            if c.get("place_id") and str(c.get("place_id")) not in selected_ids
+        ]
+        coverage_dict["attractions_selected"] = len(selected_attractions)
+        coverage_dict["attractions_omitted"] = len(omitted_list)
+        coverage_dict["omission_reasons"] = omitted_list[:15]
+        coverage_dict["final_category_distribution"] = final_cat_dist
+        planning_ctx.destination_coverage = coverage_dict
+
         _google_trace = {
             "place_provider": provider_used_label,
             "provider_used": provider_used_label,
             "google_places_called": google_places_called,
             "pre_llm_candidates": {
-                "attractions": len(getattr(planning_ctx, "candidate_attractions", []) or []),
+                "attractions": len(pre_pool_all),
                 "restaurants": len(getattr(planning_ctx, "candidate_restaurants", []) or []),
             },
             "calls_made": g_calls,
@@ -1032,6 +1099,8 @@ class PlanningEngine:
             "rejected": _provider_stats["rejected"],
             "fallback_used": fallback_used,
             "fallback_reason": fallback_reason,
+            "coverage": coverage_dict,
+            "geo_clusters": list(getattr(planning_ctx, "geo_clusters", []) or []),
             "errors": g_errors,
             "latency_ms": g_latency_ms,
             "candidate_stats": {

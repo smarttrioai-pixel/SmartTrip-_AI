@@ -59,6 +59,7 @@ class NavigationService:
                         "lat": float(item["lat"]),
                         "lon": float(item["lon"]),
                         "display_name": item.get("display_name", query),
+                        "boundingbox": item.get("boundingbox"),
                     }
                     self._geocode_cache[query] = result
                     return result

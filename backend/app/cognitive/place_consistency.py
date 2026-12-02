@@ -418,10 +418,10 @@ class PlaceConsistencyValidator:
         ):
             return False
 
-        # Shopping venues belong in shopping slots, not generic sightseeing/temple slots
+        # Shopping venues belong in shopping or generic attraction slots, not strict temple/nature/museum slots
         if slot_lower == "shopping":
             return bool(types_lower & (_SHOPPING_TYPES | _CULTURE_TYPES | _SIGHTS_TYPES))
-        if (types_lower & _SHOPPING_TYPES) and not (
+        if (types_lower & _SHOPPING_TYPES) and slot_lower not in ("attraction", "other") and not (
             types_lower & (_CULTURE_TYPES | _NATURE_TYPES | _SIGHTS_TYPES | _ADVENTURE_TYPES)
         ):
             return False

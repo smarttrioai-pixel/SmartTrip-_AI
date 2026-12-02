@@ -389,6 +389,9 @@ class CognitivePlanningContext:
     places_provider_used: str = "none"
     places_fallback_used: bool = False
     places_fallback_reason: str = ""
+    destination_bounds: dict[str, Any] = field(default_factory=dict)
+    destination_coverage: dict[str, Any] = field(default_factory=dict)
+    geo_clusters: list[dict[str, Any]] = field(default_factory=list)
 
     # --- LLM execution & validation trace ---
     llm_model_used: str = ""
@@ -448,6 +451,9 @@ class CognitivePlanningContext:
                 "fallback_reason": self.places_fallback_reason,
                 "attractions_retrieved": len(self.candidate_attractions),
                 "restaurants_retrieved": len(self.candidate_restaurants),
+                "bounds": self.destination_bounds,
+                "coverage": self.destination_coverage,
+                "geo_clusters": self.geo_clusters,
             },
             "llm": {
                 "provider": self.llm_provider,

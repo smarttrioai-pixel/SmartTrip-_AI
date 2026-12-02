@@ -29,6 +29,17 @@ import asyncio
 import logging
 from typing import Any
 
+from app.cognitive.destination_intelligence import (
+    DestinationCoverageReport,
+    are_near_duplicate_places,
+    cluster_attractions_geographically,
+    compute_destination_bounds,
+    deduplicate_candidates_smart,
+    discover_wikipedia_landmarks,
+    is_noise_place,
+    is_snack_kiosk_for_main_meal,
+    verify_place_candidate,
+)
 from app.cognitive.place_consistency import (
     PlaceConsistencyValidator,
     classify_place_category,
@@ -47,7 +58,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Search configuration
 # ---------------------------------------------------------------------------
-ATTRACTION_RADIUS_M = 15_000  # Covers coastal/city-wide landmarks cleanly
+ATTRACTION_RADIUS_M = 25_000  # Covers metro, coastal, hilltop, and heritage corridors
 MEAL_RADIUS_M = 6_000
 
 # Minimum attraction results from Google before triggering Geoapify fallback
@@ -169,6 +180,9 @@ def _candidate_to_enrichment(
     candidate: PlaceCandidate,
     *,
     is_meal: bool,
+    verified: bool = True,
+    verification_tier: str = "google_verified",
+    verification_warning: str | None = None,
 ) -> dict[str, Any]:
     """Convert a PlaceCandidate to the enrichment result dict used by PlanningEngine."""
     # Humanize the primary type
@@ -205,7 +219,9 @@ def _candidate_to_enrichment(
         "tourist_relevance": round(candidate.tourist_relevance, 3),
         "source": candidate.source,
         "source_id": candidate.place_id,
-        "verified": True,
+        "verified": verified,
+        "verification_tier": verification_tier,
+        "verification_warning": verification_warning,
     }
 
 
@@ -432,6 +448,7 @@ class PlaceEnrichmentService:
         meal_type: str | None = None,
         food_query: str | None = None,
         used_place_ids: set[str] | None = None,
+        used_candidates: list[PlaceCandidate] | None = None,
         user_preferences: list[str] | None = None,
         anchor_lat: float | None = None,
         anchor_lon: float | None = None,
@@ -440,11 +457,12 @@ class PlaceEnrichmentService:
         disliked_places: set[str] | None = None,
         disliked_categories: set[str] | None = None,
     ) -> dict[str, Any] | None:
-        """Rank and select the best unique, category-valid candidate in memory."""
+        """Rank and select the best unique, strictly verified candidate in memory."""
         if not candidates:
             return None
 
         used = used_place_ids or set()
+        used_cands = list(used_candidates or [])
         had_google = any(c.source == "google" for c in candidates)
 
         if is_meal:
@@ -454,11 +472,19 @@ class PlaceEnrichmentService:
                 and self._validator.is_valid_attraction(
                     c.types, "meal", business_status=c.business_status, place_name=c.name
                 )
+                and not is_noise_place(
+                    c.name, c.types, source=c.source, rating=c.rating, user_ratings_total=c.user_ratings_total
+                )[0]
+                and not is_snack_kiosk_for_main_meal(c.name, meal_type, food_query or "")
             ]
             if not food_candidates:
                 food_candidates = [
                     c for c in candidates
                     if self._validator.is_operational(c.business_status)
+                    and not is_noise_place(
+                        c.name, c.types, source=c.source, rating=c.rating, user_ratings_total=c.user_ratings_total
+                    )[0]
+                    and not is_snack_kiosk_for_main_meal(c.name, meal_type, food_query or "")
                 ]
             if not food_candidates:
                 return None
@@ -471,22 +497,36 @@ class PlaceEnrichmentService:
                 radius_m=MEAL_RADIUS_M,
                 used_place_ids=used,
             )
-            unused = [c for c in ranked if not c.place_id or c.place_id not in used]
+            unused = [
+                c for c in ranked
+                if (not c.place_id or c.place_id not in used)
+                and not any(are_near_duplicate_places(c, uc) for uc in used_cands)
+            ]
             best = unused[0] if unused else ranked[0]
-            result = _candidate_to_enrichment(best, is_meal=True)
+            is_ver, v_tier, v_warn = verify_place_candidate(best, is_meal=True)
+            result = _candidate_to_enrichment(
+                best,
+                is_meal=True,
+                verified=is_ver,
+                verification_tier=v_tier,
+                verification_warning=v_warn,
+            )
             result["provider_used"] = best.source
             result["canonical_category"] = "meal"
             if best.source == "geoapify":
                 result["fallback_reason"] = self._resolve_google_unavailable_reason(had_google=had_google)
             return result
 
-        # Strictly reject restaurants/cafes and closed businesses from attraction slots
+        # Strictly reject restaurants/cafes, commercial noise, micro-markers, and closed places
         valid_candidates = [
             c for c in candidates
             if self._validator.is_valid_attraction(
                 c.types, category, business_status=c.business_status, place_name=c.name
             )
             and not is_food_place(c.types, place_name=c.name)
+            and not is_noise_place(
+                c.name, c.types, source=c.source, rating=c.rating, user_ratings_total=c.user_ratings_total
+            )[0]
         ]
         if not valid_candidates:
             return None
@@ -509,12 +549,20 @@ class PlaceEnrichmentService:
             c for c in ranked
             if c.tourist_relevance >= MIN_TOURIST_RELEVANCE
             and (not c.place_id or c.place_id not in used)
+            and not any(are_near_duplicate_places(c, uc) for uc in used_cands)
         ]
         if not passing:
             return None
 
         best = passing[0]
-        result = _candidate_to_enrichment(best, is_meal=False)
+        is_ver, v_tier, v_warn = verify_place_candidate(best, is_meal=False)
+        result = _candidate_to_enrichment(
+            best,
+            is_meal=False,
+            verified=is_ver,
+            verification_tier=v_tier,
+            verification_warning=v_warn,
+        )
         result["provider_used"] = best.source
         result["canonical_category"] = classify_place_category(
             best.types, fallback_category=category, is_meal=False, place_name=best.name
@@ -532,11 +580,11 @@ class PlaceEnrichmentService:
         interests: list[str] | None = None,
         food_preference: str | None = None,
         num_days: int = 1,
+        boundingbox: list[Any] | tuple[Any, ...] | None = None,
     ) -> dict[str, Any]:
         """
-        Pre-LLM SCIF candidate retrieval across multiple attraction categories
-        and restaurants, deduplicated by place_id, ranked with user interests,
-        with Geoapify fallback and explicit fallback_reason logging.
+        Destination Intelligence + Multi-Category Retrieval + Strict Verification
+        + Coverage Accounting + Geographical Clustering BEFORE LLM itinerary generation.
         """
         import time
 
@@ -549,6 +597,7 @@ class PlaceEnrichmentService:
             if geo:
                 dest_lat = geo["lat"]
                 dest_lon = geo["lon"]
+                boundingbox = boundingbox or geo.get("boundingbox")
 
         if dest_lat is None or dest_lon is None:
             return {
@@ -561,7 +610,13 @@ class PlaceEnrichmentService:
                 "queries": queries,
                 "errors": ["Destination geocoding failed"],
                 "latency_ms": round((time.monotonic() - t0) * 1000, 1),
+                "bounds": {},
+                "coverage": DestinationCoverageReport(destination=destination).to_dict(),
+                "clusters": [],
             }
+
+        bounds = compute_destination_bounds(dest_lat, dest_lon, boundingbox)
+        coverage = DestinationCoverageReport(destination=destination)
 
         attraction_query = (
             f"{', '.join((interests or [])[:3])} attractions in {destination}"
@@ -576,11 +631,21 @@ class PlaceEnrichmentService:
         queries.extend([attraction_query, food_query])
 
         google_called = self._google_enabled
-        google_attractions: list[PlaceCandidate] = []
+        google_raw_attractions: list[PlaceCandidate] = []
+        geoapify_raw_attractions: list[PlaceCandidate] = []
+        wiki_seeds: list[str] = []
         fallback_reason = ""
 
+        # Authoritative Wikipedia discovery ONLY when real GooglePlacesProvider is active
+        # (non-blocking 3.5s cacheable call; skips on mock providers in unit tests)
+        if isinstance(self._google, GooglePlacesProvider) and self._google_enabled:
+            try:
+                wiki_seeds = await discover_wikipedia_landmarks(destination)
+            except Exception:
+                wiki_seeds = []
+
         async def _pre_attractions() -> list[PlaceCandidate]:
-            nonlocal google_attractions, fallback_reason
+            nonlocal google_raw_attractions, geoapify_raw_attractions, fallback_reason
             if self._google_enabled:
                 multi_fn = getattr(self._google, "search_multi_category_attractions", None)
                 if isinstance(self._google, GooglePlacesProvider) and callable(multi_fn):
@@ -589,31 +654,39 @@ class PlaceEnrichmentService:
                         lon=dest_lon,
                         destination=destination,
                         interests=interests or [],
-                        radius_m=ATTRACTION_RADIUS_M,
+                        radius_m=bounds.radius_m,
+                        seed_queries=wiki_seeds,
                     )
                     queries.append(f"multi_category_attractions:{destination}")
-                    google_attractions = list(raw or [])
+                    google_raw_attractions = list(raw or [])
                 else:
                     # Compatible with mocked test providers implementing search_attractions
                     raw = await self._google.search_attractions(
                         lat=dest_lat,
                         lon=dest_lon,
                         query=attraction_query,
-                        radius_m=ATTRACTION_RADIUS_M,
+                        radius_m=bounds.radius_m,
                         limit=25,
                     )
-                    google_attractions = list(raw or [])
+                    google_raw_attractions = list(raw or [])
 
-            google_valid = [
-                c for c in _deduplicate_candidates(google_attractions)
-                if self._validator.is_valid_attraction(
+            coverage.google_results = len(google_raw_attractions)
+
+            google_valid: list[PlaceCandidate] = []
+            for c in google_raw_attractions:
+                is_ver, _tier, warn = verify_place_candidate(c, is_meal=False)
+                valid_slot = self._validator.is_valid_attraction(
                     c.types, "attraction", business_status=c.business_status, place_name=c.name
                 )
-                and not is_food_place(c.types, place_name=c.name)
-            ]
+                if not is_ver or not valid_slot or is_food_place(c.types, place_name=c.name):
+                    coverage.attractions_rejected += 1
+                    coverage.rejection_reasons.append({"name": c.name, "reason": warn or "invalid_or_food"})
+                    continue
+                google_valid.append(c)
 
-            target_pool = max(4, num_days * 4)
+            target_pool = max(4, num_days * 5)
             merged = list(google_valid)
+
             if len(merged) < target_pool and self._geoapify_fallback_enabled:
                 fallback_reason = self._resolve_google_unavailable_reason(
                     had_google=bool(google_valid)
@@ -623,21 +696,21 @@ class PlaceEnrichmentService:
                         latitude=dest_lat,
                         longitude=dest_lon,
                         categories=GeoapifyProvider.categories_for_concept("attraction"),
-                        radius_meters=ATTRACTION_RADIUS_M,
+                        radius_meters=bounds.radius_m,
                         limit=20,
                     ),
                     self._geoapify.search_places(
                         latitude=dest_lat,
                         longitude=dest_lon,
                         categories=GeoapifyProvider.categories_for_concept("culture"),
-                        radius_meters=ATTRACTION_RADIUS_M,
+                        radius_meters=bounds.radius_m,
                         limit=15,
                     ),
                     self._geoapify.search_places(
                         latitude=dest_lat,
                         longitude=dest_lon,
                         categories=GeoapifyProvider.categories_for_concept("nature"),
-                        radius_meters=ATTRACTION_RADIUS_M,
+                        radius_meters=bounds.radius_m,
                         limit=15,
                     ),
                     return_exceptions=True,
@@ -662,11 +735,28 @@ class PlaceEnrichmentService:
                             source="geoapify",
                             website=r.get("website"),
                         )
-                        if not is_food_place(cand.types, place_name=cand.name) and self._validator.is_valid_attraction(
+                        geoapify_raw_attractions.append(cand)
+                        is_ver, _tier, warn = verify_place_candidate(cand, is_meal=False)
+                        valid_slot = self._validator.is_valid_attraction(
                             cand.types, "attraction", place_name=cand.name
-                        ):
-                            merged.append(cand)
-            return _deduplicate_candidates(merged)
+                        )
+                        if not is_ver or not valid_slot or is_food_place(cand.types, place_name=cand.name):
+                            coverage.attractions_rejected += 1
+                            coverage.rejection_reasons.append({"name": cand.name, "reason": warn or "geoapify_noise_or_food"})
+                            continue
+                        merged.append(cand)
+
+            coverage.geoapify_results = len(geoapify_raw_attractions)
+            deduped, dup_list = deduplicate_candidates_smart(merged)
+            coverage.duplicates_removed = len(dup_list)
+            coverage.major_attractions_discovered = len(
+                set(wiki_seeds) | {c.name for c in (google_raw_attractions + geoapify_raw_attractions)}
+            )
+            coverage.estimated_major_attractions = max(
+                len(wiki_seeds),
+                min(30, max(12, coverage.major_attractions_discovered)),
+            )
+            return deduped
 
         attractions, restaurants = await asyncio.gather(
             _pre_attractions(),
@@ -679,25 +769,44 @@ class PlaceEnrichmentService:
         )
 
         # Rank attractions and preserve category diversity scaled to trip duration
-        attr_limit = min(30, max(12, num_days * 7))
+        attr_limit = min(32, max(12, num_days * 8))
         if attractions:
             attractions = self._ranker.score_candidates(
                 attractions,
                 slot_intent=attraction_query,
                 user_preferences=interests or [],
-                radius_m=ATTRACTION_RADIUS_M,
+                radius_m=bounds.radius_m,
             )
-            attractions = [
-                c for c in attractions
-                if c.tourist_relevance >= MIN_TOURIST_RELEVANCE
-                and self._validator.is_operational(c.business_status)
-                and not is_food_place(c.types, place_name=c.name)
-            ]
-            attractions = _diversify_attractions(attractions, attr_limit)
+            passing_attractions = []
+            for c in attractions:
+                if (
+                    c.tourist_relevance >= MIN_TOURIST_RELEVANCE
+                    and self._validator.is_operational(c.business_status)
+                    and not is_food_place(c.types, place_name=c.name)
+                ):
+                    passing_attractions.append(c)
+                else:
+                    coverage.attractions_rejected += 1
+                    coverage.rejection_reasons.append({"name": c.name, "reason": "below_relevance_threshold"})
+
+            coverage.major_attractions_verified = len(passing_attractions)
+            attractions = _diversify_attractions(passing_attractions, attr_limit)
+
+            # Compute category distribution of verified attractions
+            for a in attractions:
+                cat = classify_place_category(a.types, place_name=a.name)
+                coverage.category_distribution[cat] = coverage.category_distribution.get(cat, 0) + 1
+
+        clusters = cluster_attractions_geographically(
+            attractions,
+            num_days=num_days,
+            center_lat=dest_lat,
+            center_lon=dest_lon,
+        )
 
         rest_limit = min(15, max(8, num_days * 4))
         if restaurants:
-            restaurants = _deduplicate_candidates(restaurants)
+            restaurants, _ = deduplicate_candidates_smart(restaurants)
             restaurants = self._ranker.score_restaurant_candidates(
                 restaurants,
                 food_query=food_query,
@@ -707,6 +816,9 @@ class PlaceEnrichmentService:
             restaurants = [
                 c for c in restaurants
                 if self._validator.is_operational(c.business_status)
+                and not is_noise_place(
+                    c.name, c.types, source=c.source, rating=c.rating, user_ratings_total=c.user_ratings_total
+                )[0]
             ][:rest_limit]
 
         sources = {c.source for c in (attractions + restaurants) if getattr(c, "source", None)}
@@ -726,9 +838,12 @@ class PlaceEnrichmentService:
         latency_ms = round((time.monotonic() - t0) * 1000, 1)
         logger.info(
             "PRE_LLM_PLACES_RETRIEVAL destination=%r google_called=%s provider=%s "
-            "attractions=%d restaurants=%d fallback=%s fallback_reason=%r latency_ms=%.1f",
+            "attractions=%d restaurants=%d clusters=%d dups_removed=%d rejected=%d "
+            "fallback=%s fallback_reason=%r latency_ms=%.1f",
             destination, google_called, provider_used,
-            len(attractions), len(restaurants), fallback_used, fallback_reason, latency_ms,
+            len(attractions), len(restaurants), len(clusters),
+            coverage.duplicates_removed, coverage.attractions_rejected,
+            fallback_used, fallback_reason, latency_ms,
         )
         return {
             "attractions": attractions,
@@ -740,6 +855,14 @@ class PlaceEnrichmentService:
             "queries": queries,
             "errors": errors,
             "latency_ms": latency_ms,
+            "bounds": {
+                "center_lat": bounds.center_lat,
+                "center_lon": bounds.center_lon,
+                "radius_m": bounds.radius_m,
+                "source": bounds.source,
+            },
+            "coverage": coverage.to_dict(),
+            "clusters": clusters,
         }
 
     async def _fetch_attraction_candidates(
@@ -803,7 +926,11 @@ class PlaceEnrichmentService:
                     candidates = [
                         c for c in raw
                         if not is_food_place(c.types, place_name=c.name)
+                        and not is_noise_place(
+                            c.name, c.types, source=c.source, rating=c.rating, user_ratings_total=c.user_ratings_total
+                        )[0]
                     ]
+                    candidates, _ = deduplicate_candidates_smart(candidates)
             except Exception as exc:
                 logger.warning("Google attraction search failed for %r: %s", destination, exc)
 
@@ -836,12 +963,12 @@ class PlaceEnrichmentService:
                         )
                         for r in geo_results if r.get("name")
                     ]
-                    candidates = _deduplicate_candidates(
-                        candidates + [
-                            c for c in geo_candidates
-                            if not is_food_place(c.types, place_name=c.name)
-                        ]
-                    )
+                    merged_slot = candidates + [
+                        c for c in geo_candidates
+                        if not is_food_place(c.types, place_name=c.name)
+                        and not is_noise_place(c.name, c.types, source=c.source)[0]
+                    ]
+                    candidates, _ = deduplicate_candidates_smart(merged_slot)
             except Exception as exc:
                 logger.warning("Geoapify fallback failed for %r: %s", destination, exc)
 
