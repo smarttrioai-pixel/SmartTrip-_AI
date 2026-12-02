@@ -25,7 +25,7 @@ from app.services.context_builder import ContextBuilder
 from app.services.embedding_service import EmbeddingService
 from app.services.llm_service import LLMService
 from app.services.providers.base import BaseLLMProvider
-from app.services.providers.gemini_provider import GeminiTextProvider
+from app.services.providers.groq_provider import GroqProvider
 from app.services.place_enrichment_service import PlaceEnrichmentService, get_place_enrichment_service
 from app.integrations.geoapify_provider import GeoapifyProvider, get_geoapify_provider
 from app.integrations.google_places_provider import GooglePlacesProvider, get_google_places_provider
@@ -43,25 +43,68 @@ bearer_scheme = HTTPBearer(auto_error=False)
 _settings = get_settings()
 
 
-def get_llm_provider() -> BaseLLMProvider:
-    """Factory: returns GeminiTextProvider with multi-key rotation."""
-    keys = _settings.get_gemini_api_keys()
-    if not keys:
+_itinerary_provider_instance: BaseLLMProvider | None = None
+_chat_provider_instance: BaseLLMProvider | None = None
+_fallback_provider_instance: BaseLLMProvider | None = None
+
+
+def _require_groq_key() -> str:
+    key = (_settings.GROQ_API_KEY or "").strip()
+    if not key:
         raise RuntimeError(
-            "No Gemini API key found. Set GEMINI_API_KEYS (comma-separated list) "
-            "or GEMINI_API_KEY in your .env file."
+            "GROQ_API_KEY is not set. Set GROQ_API_KEY in your environment or .env file."
         )
-    return GeminiTextProvider(
-        api_keys=keys,
-        model=_settings.GEMINI_MODEL,
-    )
+    return key
+
+
+def get_llm_provider() -> BaseLLMProvider:
+    """Factory: returns shared GroqProvider configured for itinerary generation (GPT-OSS 120B)."""
+    global _itinerary_provider_instance
+    if _itinerary_provider_instance is None:
+        _itinerary_provider_instance = GroqProvider(
+            api_key=_require_groq_key(),
+            model=_settings.GROQ_ITINERARY_MODEL,
+            timeout=_settings.GROQ_TIMEOUT_SECONDS,
+        )
+    return _itinerary_provider_instance
+
+
+def get_chat_llm_provider() -> BaseLLMProvider:
+    """Factory: returns shared GroqProvider configured for travel chatbot & diary (GPT-OSS 20B)."""
+    global _chat_provider_instance
+    if _chat_provider_instance is None:
+        _chat_provider_instance = GroqProvider(
+            api_key=_require_groq_key(),
+            model=_settings.GROQ_CHAT_MODEL,
+            timeout=_settings.GROQ_TIMEOUT_SECONDS,
+        )
+    return _chat_provider_instance
+
+
+def get_fallback_llm_provider() -> BaseLLMProvider | None:
+    """Factory: returns shared GroqProvider configured as reasoning fallback (Qwen 3.8 27B)."""
+    global _fallback_provider_instance
+    fallback_model = (_settings.GROQ_FALLBACK_MODEL or "").strip()
+    if not fallback_model:
+        return None
+    if _fallback_provider_instance is None:
+        _fallback_provider_instance = GroqProvider(
+            api_key=_require_groq_key(),
+            model=fallback_model,
+            timeout=_settings.GROQ_TIMEOUT_SECONDS,
+        )
+    return _fallback_provider_instance
 
 
 def get_llm_service(
     provider: Annotated[BaseLLMProvider, Depends(get_llm_provider)],
 ) -> LLMService:
-    """Construct LLMService with the active LLM provider."""
-    return LLMService(provider)
+    """Construct LLMService with primary (120B), chat (20B), and fallback (Qwen 27B) Groq providers."""
+    return LLMService(
+        provider,
+        chat_provider=get_chat_llm_provider(),
+        fallback_provider=get_fallback_llm_provider(),
+    )
 
 
 def get_embedding_service() -> EmbeddingService:
@@ -230,6 +273,7 @@ def get_chat_service(
     llm_service: Annotated[LLMService, Depends(get_llm_service)],
     context_builder: Annotated[ContextBuilder, Depends(get_context_builder)],
     trip_repo: Annotated[TripRepository, Depends(get_trip_repository)],
+    user_profile_engine: Annotated[UserProfileEngine, Depends(get_user_profile_engine)],
 ) -> ChatService:
     return ChatService(
         repo,
@@ -237,6 +281,7 @@ def get_chat_service(
         llm_service=llm_service,
         context_builder=context_builder,
         trip_repository=trip_repo,
+        user_profile_engine=user_profile_engine,
     )
 
 

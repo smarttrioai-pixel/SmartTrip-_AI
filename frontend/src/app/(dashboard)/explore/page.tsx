@@ -107,9 +107,13 @@ function ExploreARPageContent() {
   };
 
   const handleAsk = () => {
-    if (!question || !analysisResult) return;
+    if (!question || (!analysisResult && !capturedImageB64)) return;
     askMutation.mutate(
-      { landmarkName: analysisResult.landmark_name, question },
+      {
+        landmarkName: analysisResult?.landmark_name ?? "",
+        question,
+        imageB64: capturedImageB64 ?? undefined,
+      },
       {
         onSuccess: (data) => {
           setQaHistory((prev) => [...prev, `Q: ${data.question}\nA: ${data.answer}`]);

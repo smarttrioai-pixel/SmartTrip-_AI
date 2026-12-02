@@ -25,6 +25,7 @@ Principles enforced here:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -131,6 +132,8 @@ def _candidate_to_enrichment(
             None if candidate.opening_hours else "Not available from provider."
         ),
         "business_status": candidate.business_status,
+        "website": getattr(candidate, "website", None),
+        "google_maps_url": getattr(candidate, "google_maps_url", None),
         "estimated_ticket_price": None,
         "estimated_ticket_price_note": "Not available from provider.",
         "wikipedia_summary": None,
@@ -173,50 +176,62 @@ class PlaceEnrichmentService:
         self._ranker = tourist_ranker
         self._validator = place_consistency_validator
         self._settings = get_settings()
+        self._dest_geo_cache: dict[str, dict[str, Any] | None] = {}
+        self._geo_lock = asyncio.Lock()
 
     @property
     def _google_enabled(self) -> bool:
         return (
             self._settings.PLACE_PROVIDER == "google"
-            and bool(self._settings.GOOGLE_PLACES_API_KEY)
+            and self._google.is_available
         )
 
     @property
     def _geoapify_fallback_enabled(self) -> bool:
-        return self._settings.ENABLE_GEOAPIFY_FALLBACK and bool(self._settings.GEOAPIFY_API_KEY)
+        return self._settings.ENABLE_GEOAPIFY_FALLBACK and bool(
+            self._settings.GEOAPIFY_API_KEY and self._settings.GEOAPIFY_API_KEY.strip()
+        )
 
     async def _resolve_destination_coords(self, destination: str) -> dict[str, Any] | None:
         """
-        Geocode destination. Tries Google first, then Geoapify, then Nominatim.
-        Returns None if all fail.
+        Geocode destination with in-memory caching and concurrency-safe locking.
+        Tries Google first, then Geoapify, then Nominatim. Returns None if all fail.
         """
-        # Try Google geocoding
-        if self._google_enabled:
-            try:
-                geo = await self._google.geocode(destination)
-                if geo:
-                    return {"lat": geo.lat, "lon": geo.lon}
-            except Exception as e:
-                logger.warning("Google geocode failed for %r: %s", destination, e)
+        cache_key = destination.strip().lower()
+        if cache_key in self._dest_geo_cache:
+            return self._dest_geo_cache[cache_key]
 
-        # Try Geoapify geocoding
-        if self._settings.GEOAPIFY_API_KEY:
-            try:
-                geo = await self._geoapify.geocode(destination)
-                if geo:
-                    return {"lat": geo["lat"], "lon": geo["lon"]}
-            except Exception as e:
-                logger.warning("Geoapify geocode failed for %r: %s", destination, e)
+        async with self._geo_lock:
+            if cache_key in self._dest_geo_cache:
+                return self._dest_geo_cache[cache_key]
 
-        # Fallback to Nominatim (NavigationService)
-        try:
-            nav_geo = await self._navigation.geocode(destination)
-            if nav_geo:
-                return {"lat": nav_geo["lat"], "lon": nav_geo["lon"]}
-        except Exception as e:
-            logger.warning("Nominatim geocode failed for %r: %s", destination, e)
+            resolved: dict[str, Any] | None = None
+            if self._google_enabled:
+                try:
+                    geo = await self._google.geocode(destination)
+                    if geo:
+                        resolved = {"lat": geo.lat, "lon": geo.lon}
+                except Exception as e:
+                    logger.warning("Google geocode failed for %r: %s", destination, e)
 
-        return None
+            if resolved is None and self._settings.GEOAPIFY_API_KEY:
+                try:
+                    geo = await self._geoapify.geocode(destination)
+                    if geo:
+                        resolved = {"lat": geo["lat"], "lon": geo["lon"]}
+                except Exception as e:
+                    logger.warning("Geoapify geocode failed for %r: %s", destination, e)
+
+            if resolved is None:
+                try:
+                    nav_geo = await self._navigation.geocode(destination)
+                    if nav_geo:
+                        resolved = {"lat": nav_geo["lat"], "lon": nav_geo["lon"]}
+                except Exception as e:
+                    logger.warning("Nominatim geocode failed for %r: %s", destination, e)
+
+            self._dest_geo_cache[cache_key] = resolved
+            return resolved
 
     async def enrich_place(
         self,
@@ -232,23 +247,12 @@ class PlaceEnrichmentService:
         food_query: str | None = None,
         used_place_ids: set[str] | None = None,
         user_preferences: list[str] | None = None,
+        dest_lat: float | None = None,
+        dest_lon: float | None = None,
     ) -> dict[str, Any] | None:
         """
         Resolve a planning intent to a verified real place.
-
-        Args:
-            title:          Qwen-generated slot title (kept as fallback hint only).
-            slot_intent:    Qwen planning intent string (preferred).
-            place_query:    Targeted search query from Qwen.
-            place_type_hint: Qwen-suggested Google type hint.
-            category:       Activity category (meal|attraction|culture|nature|museum...).
-            meal_type:      breakfast|lunch|dinner (for meal slots).
-            food_query:     Food/cuisine search query from Qwen.
-            used_place_ids: Set of already-used place IDs (deduplication).
-            user_preferences: User memory preferences for ranking.
-
-        Returns:
-            Verified enrichment dict or None.
+        Accepts optional pre-resolved dest_lat/dest_lon to avoid redundant geocoding.
         """
         is_meal = (
             (category or "").lower() == "meal"
@@ -256,17 +260,16 @@ class PlaceEnrichmentService:
             or bool(food_query)
         )
 
-        # Resolve destination coordinates
-        geo = await self._resolve_destination_coords(destination)
-        if geo is None:
-            logger.warning(
-                "place_enrichment destination=%r geocode_failed — cannot enrich %r",
-                destination, title,
-            )
-            return None
-
-        dest_lat: float = geo["lat"]
-        dest_lon: float = geo["lon"]
+        if dest_lat is None or dest_lon is None:
+            geo = await self._resolve_destination_coords(destination)
+            if geo is None:
+                logger.warning(
+                    "place_enrichment destination=%r geocode_failed — cannot enrich %r",
+                    destination, title,
+                )
+                return None
+            dest_lat = geo["lat"]
+            dest_lon = geo["lon"]
 
         effective_intent = slot_intent or title or ""
         effective_query = place_query or food_query or effective_intent
@@ -294,6 +297,360 @@ class PlaceEnrichmentService:
                 used_place_ids=used_place_ids,
                 user_preferences=user_preferences,
             )
+
+    async def fetch_slot_candidates(
+        self,
+        *,
+        title: str,
+        destination: str,
+        dest_lat: float,
+        dest_lon: float,
+        slot_intent: str | None = None,
+        place_query: str | None = None,
+        category: str | None = None,
+        meal_type: str | None = None,
+        food_query: str | None = None,
+    ) -> tuple[bool, list[PlaceCandidate]]:
+        """Fetch raw PlaceCandidate list for a slot (safe to run concurrently)."""
+        is_meal = (
+            (category or "").lower() == "meal"
+            or bool(meal_type)
+            or bool(food_query)
+        )
+        effective_intent = slot_intent or title or ""
+        effective_query = place_query or food_query or effective_intent
+        effective_category = category or ("meal" if is_meal else "attraction")
+
+        if is_meal:
+            candidates = await self._fetch_meal_candidates(
+                destination=destination,
+                dest_lat=dest_lat,
+                dest_lon=dest_lon,
+                food_query=food_query or effective_query,
+            )
+            return True, candidates
+
+        candidates = await self._fetch_attraction_candidates(
+            destination=destination,
+            dest_lat=dest_lat,
+            dest_lon=dest_lon,
+            slot_intent=effective_intent,
+            category=effective_category,
+        )
+        return False, candidates
+
+    def select_best_from_candidates(
+        self,
+        candidates: list[PlaceCandidate],
+        *,
+        is_meal: bool,
+        title: str,
+        destination: str,
+        slot_intent: str,
+        category: str,
+        meal_type: str | None = None,
+        food_query: str | None = None,
+        used_place_ids: set[str] | None = None,
+        user_preferences: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Rank and select the best unique candidate synchronously in memory."""
+        if not candidates:
+            return None
+
+        if is_meal:
+            ranked = self._ranker.score_restaurant_candidates(
+                candidates,
+                food_query=food_query or "",
+                meal_type=meal_type,
+                user_preferences=user_preferences or [],
+                radius_m=MEAL_RADIUS_M,
+                used_place_ids=used_place_ids,
+            )
+            best = ranked[0]
+            result = _candidate_to_enrichment(best, is_meal=True)
+            result["provider_used"] = best.source
+            return result
+
+        ranked = self._ranker.score_candidates(
+            candidates,
+            slot_intent=slot_intent,
+            user_preferences=user_preferences or [],
+            radius_m=ATTRACTION_RADIUS_M,
+            used_place_ids=used_place_ids,
+        )
+        passing = [c for c in ranked if c.tourist_relevance >= MIN_TOURIST_RELEVANCE]
+        if not passing:
+            return None
+
+        best = passing[0]
+        if not self._validator.is_valid_attraction(
+            best.types, category, business_status=best.business_status
+        ):
+            for alt in passing[1:]:
+                if self._validator.is_valid_attraction(
+                    alt.types, category, business_status=alt.business_status
+                ):
+                    best = alt
+                    break
+            else:
+                return None
+
+        result = _candidate_to_enrichment(best, is_meal=False)
+        result["provider_used"] = best.source
+        return result
+
+    async def retrieve_destination_candidates(
+        self,
+        *,
+        destination: str,
+        dest_lat: float | None,
+        dest_lon: float | None,
+        interests: list[str] | None = None,
+        food_preference: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Pre-LLM SCIF candidate retrieval.
+        Fetches real attraction and restaurant candidates for `destination` from
+        Google Places API (New) primary with Geoapify fallback BEFORE Groq generates,
+        so ReMAP + Groq GPT-OSS 120B can select from verified real-world venues.
+        """
+        import time
+
+        t0 = time.monotonic()
+        errors: list[str] = []
+        queries: list[str] = []
+
+        if dest_lat is None or dest_lon is None:
+            geo = await self._resolve_destination_coords(destination)
+            if geo:
+                dest_lat = geo["lat"]
+                dest_lon = geo["lon"]
+
+        if dest_lat is None or dest_lon is None:
+            return {
+                "attractions": [],
+                "restaurants": [],
+                "google_called": False,
+                "provider_used": "none",
+                "fallback_used": False,
+                "queries": queries,
+                "errors": ["Destination geocoding failed"],
+                "latency_ms": round((time.monotonic() - t0) * 1000, 1),
+            }
+
+        attraction_query = (
+            f"{', '.join((interests or [])[:3])} attractions in {destination}"
+            if interests
+            else f"top tourist attractions in {destination}"
+        )
+        food_query = (
+            f"{food_preference} restaurants in {destination}"
+            if food_preference and food_preference not in ("no_preference", "any", "")
+            else f"popular local restaurants in {destination}"
+        )
+        queries.extend([attraction_query, food_query])
+
+        google_called = self._google_enabled
+        attr_task = self._fetch_attraction_candidates(
+            destination=destination,
+            dest_lat=dest_lat,
+            dest_lon=dest_lon,
+            slot_intent=attraction_query,
+            category="attraction",
+        )
+        meal_task = self._fetch_meal_candidates(
+            destination=destination,
+            dest_lat=dest_lat,
+            dest_lon=dest_lon,
+            food_query=food_query,
+        )
+
+        attractions, restaurants = await asyncio.gather(attr_task, meal_task)
+
+        # Rank attractions by tourist relevance so top candidates surface cleanly
+        if attractions:
+            attractions = self._ranker.score_candidates(
+                attractions,
+                slot_intent=attraction_query,
+                user_preferences=interests or [],
+                radius_m=ATTRACTION_RADIUS_M,
+            )
+            attractions = [
+                c for c in attractions
+                if c.tourist_relevance >= MIN_TOURIST_RELEVANCE
+                and self._validator.is_operational(c.business_status)
+            ][:15]
+
+        if restaurants:
+            restaurants = self._ranker.score_restaurant_candidates(
+                restaurants,
+                food_query=food_query,
+                user_preferences=interests or [],
+                radius_m=MEAL_RADIUS_M,
+            )
+            restaurants = [
+                c for c in restaurants
+                if self._validator.is_operational(c.business_status)
+            ][:10]
+
+        sources = {c.source for c in (attractions + restaurants) if getattr(c, "source", None)}
+        if "google" in sources and "geoapify" in sources:
+            provider_used = "google+geoapify"
+        elif "google" in sources:
+            provider_used = "google"
+        elif "geoapify" in sources:
+            provider_used = "geoapify"
+        else:
+            provider_used = "none"
+
+        fallback_used = "geoapify" in sources
+
+        latency_ms = round((time.monotonic() - t0) * 1000, 1)
+        logger.info(
+            "PRE_LLM_PLACES_RETRIEVAL destination=%r google_called=%s provider=%s "
+            "attractions=%d restaurants=%d fallback=%s latency_ms=%.1f",
+            destination, google_called, provider_used,
+            len(attractions), len(restaurants), fallback_used, latency_ms,
+        )
+        return {
+            "attractions": attractions,
+            "restaurants": restaurants,
+            "google_called": google_called,
+            "provider_used": provider_used,
+            "fallback_used": fallback_used,
+            "queries": queries,
+            "errors": errors,
+            "latency_ms": latency_ms,
+        }
+
+    async def _fetch_attraction_candidates(
+        self,
+        *,
+        destination: str,
+        dest_lat: float,
+        dest_lon: float,
+        slot_intent: str,
+        category: str,
+    ) -> list[PlaceCandidate]:
+        candidates: list[PlaceCandidate] = []
+        if self._google_enabled:
+            query = _build_attraction_query(slot_intent, category, destination)
+            try:
+                raw = await self._google.search_attractions(
+                    lat=dest_lat,
+                    lon=dest_lon,
+                    query=query,
+                    radius_m=ATTRACTION_RADIUS_M,
+                    limit=25,
+                )
+                # Retry with simplified destination query if specific slot query yielded nothing
+                if not raw and self._google.is_available:
+                    alt_query = f"tourist attractions {destination}"
+                    if alt_query.lower() != query.lower():
+                        raw = await self._google.search_attractions(
+                            lat=dest_lat,
+                            lon=dest_lon,
+                            query=alt_query,
+                            radius_m=ATTRACTION_RADIUS_M,
+                            limit=25,
+                        )
+                if raw:
+                    candidates = raw
+            except Exception as exc:
+                logger.warning("Google attraction search failed for %r: %s", destination, exc)
+
+        if len(candidates) < _MIN_GOOGLE_ATTRACTION_CANDIDATES and self._geoapify_fallback_enabled:
+            try:
+                concept = category or "attraction"
+                geo_categories = GeoapifyProvider.categories_for_concept(concept)
+                geo_results = await self._geoapify.search_places(
+                    latitude=dest_lat,
+                    longitude=dest_lon,
+                    categories=geo_categories,
+                    radius_meters=ATTRACTION_RADIUS_M,
+                    limit=20,
+                )
+                if geo_results:
+                    geo_candidates = [
+                        PlaceCandidate(
+                            place_id=r.get("place_id") or r.get("source_id") or "",
+                            name=r.get("name") or "",
+                            lat=r.get("lat", dest_lat),
+                            lon=r.get("lon", dest_lon),
+                            address=r.get("address"),
+                            rating=None,
+                            user_ratings_total=None,
+                            types=[c.split(".")[-1] for c in r.get("categories", [])],
+                            opening_hours=r.get("opening_hours"),
+                            distance_m=float(r.get("distance_m", 0)),
+                            source="geoapify",
+                        )
+                        for r in geo_results if r.get("name")
+                    ]
+                    candidates = candidates + geo_candidates
+            except Exception as exc:
+                logger.warning("Geoapify fallback failed for %r: %s", destination, exc)
+
+        return candidates
+
+    async def _fetch_meal_candidates(
+        self,
+        *,
+        destination: str,
+        dest_lat: float,
+        dest_lon: float,
+        food_query: str,
+    ) -> list[PlaceCandidate]:
+        candidates: list[PlaceCandidate] = []
+        effective_query = food_query or f"restaurant {destination}"
+        if destination.lower() not in effective_query.lower():
+            effective_query = f"{effective_query} {destination}"
+
+        if self._google_enabled:
+            try:
+                raw = await self._google.search_restaurants(
+                    lat=dest_lat,
+                    lon=dest_lon,
+                    food_query=effective_query,
+                    radius_m=MEAL_RADIUS_M,
+                    limit=20,
+                )
+                if raw:
+                    candidates = raw
+            except Exception as exc:
+                logger.warning("Google restaurant search failed for %r: %s", destination, exc)
+
+        if len(candidates) < _MIN_GOOGLE_RESTAURANT_CANDIDATES and self._geoapify_fallback_enabled:
+            try:
+                geo_categories = CATEGORY_MAP["meal"]
+                geo_results = await self._geoapify.search_places(
+                    latitude=dest_lat,
+                    longitude=dest_lon,
+                    categories=geo_categories,
+                    radius_meters=MEAL_RADIUS_M,
+                    limit=20,
+                )
+                if geo_results:
+                    geo_candidates = [
+                        PlaceCandidate(
+                            place_id=r.get("place_id") or r.get("source_id") or "",
+                            name=r.get("name") or "",
+                            lat=r.get("lat", dest_lat),
+                            lon=r.get("lon", dest_lon),
+                            address=r.get("address"),
+                            rating=None,
+                            types=["restaurant"],
+                            opening_hours=r.get("opening_hours"),
+                            distance_m=float(r.get("distance_m", 0)),
+                            source="geoapify",
+                        )
+                        for r in geo_results if r.get("name")
+                    ]
+                    candidates = candidates + geo_candidates
+            except Exception as exc:
+                logger.warning("Geoapify meal fallback failed for %r: %s", destination, exc)
+
+        return candidates
 
     # ------------------------------------------------------------------
     # Attraction enrichment

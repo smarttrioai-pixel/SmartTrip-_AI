@@ -73,9 +73,48 @@ class Settings(BaseSettings):
     # LLM Provider selection
     # ------------------------------------------------------------------
     LLM_PROVIDER: str = Field(
-        default="gemini",
-        description="Primary LLM provider: 'gemini' (default)",
+        default="groq",
+        description="Primary text LLM provider: 'groq' (default)",
     )
+
+    # ------------------------------------------------------------------
+    # GroqCloud — PRIMARY TEXT INTELLIGENCE
+    #   Itinerary / Planning / Modification -> openai/gpt-oss-120b
+    #   Chatbot / Diary / Quick QA          -> openai/gpt-oss-20b
+    #   Fallback on transient rate limits   -> qwen/qwen3.8-27b
+    # ------------------------------------------------------------------
+    GROQ_API_KEY: str | None = Field(
+        default=None,
+        description="GroqCloud API key for text generation, itinerary planning, and chat.",
+    )
+
+    GROQ_ITINERARY_MODEL: str = Field(
+        default="openai/gpt-oss-120b",
+        description="Primary Groq model for itinerary generation and structured planning.",
+    )
+
+    GROQ_CHAT_MODEL: str = Field(
+        default="openai/gpt-oss-20b",
+        description="Primary Groq model for travel chatbot, diary stories, and quick text QA.",
+    )
+
+    GROQ_FALLBACK_MODEL: str = Field(
+        default="qwen/qwen3.8-27b",
+        description="Fallback Groq reasoning model used on transient failures or 429 rate limits.",
+    )
+
+    GROQ_TIMEOUT_SECONDS: float = Field(
+        default=45.0,
+        description="HTTP request timeout in seconds for GroqCloud requests.",
+    )
+
+    @field_validator("GROQ_ITINERARY_MODEL", "GROQ_CHAT_MODEL", "GROQ_FALLBACK_MODEL")
+    @classmethod
+    def _validate_non_empty_model(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("Groq model identifier cannot be empty.")
+        return cleaned
 
     # ------------------------------------------------------------------
     # PDF export
@@ -88,7 +127,7 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
     # Hugging Face Inference API  — EMBEDDINGS ONLY
     # HuggingFace is used exclusively for sentence-transformer embeddings
-    # (MemoryEngine similarity search). Text generation uses Groq above.
+    # (MemoryEngine similarity search). Text generation uses GroqCloud above.
     # ------------------------------------------------------------------
     HF_API_TOKEN: str | None = Field(
         default=None,
@@ -101,50 +140,62 @@ class Settings(BaseSettings):
     )
 
     # ------------------------------------------------------------------
-    # Gemini AI  — PRIMARY LLM + VISION
-    # ALL text generation (itinerary, chat, diary, Q&A) routes through Gemini.
-    # Vision stays in app/integrations/gemini_vision_service.py.
-    #
-    # MULTI-KEY ROTATION:
-    #   Set GEMINI_API_KEYS as a comma-separated list of API keys.
-    #   Example: GEMINI_API_KEYS=AIzaKey1,AIzaKey2,AIzaKey3
-    #   The provider rotates to the next key automatically on 429 / quota errors.
-    #   GEMINI_API_KEY (single key) is also supported as a fallback.
+    # Google Gemini — VISION INTELLIGENCE ONLY
+    # Handles multimodal image understanding: landmark recognition, AR Explore,
+    # image Q&A, and travel diary photo descriptions. Kept separate from text
+    # itinerary generation and chatbot (which run on GroqCloud).
     # ------------------------------------------------------------------
     GEMINI_API_KEY: str | None = Field(
         default=None,
-        description=(
-            "Single Google Gemini API Key. Used if GEMINI_API_KEYS is not set. "
-            "For multi-key rotation, use GEMINI_API_KEYS instead."
-        ),
+        description="Google Gemini API Key for vision / image understanding.",
     )
 
     GEMINI_API_KEYS: str | None = Field(
         default=None,
-        description=(
-            "Comma-separated list of Google Gemini API Keys for automatic key rotation. "
-            "Example: AIzaKey1,AIzaKey2,AIzaKey3. "
-            "When a key hits its quota (429), the provider automatically tries the next key."
-        ),
+        description="Optional comma-separated Google Gemini API Keys for rotation.",
+    )
+
+    GEMINI_VISION_MODEL: str = Field(
+        default="gemini-2.5-flash",
+        description="Supported image-capable Gemini model for vision tasks.",
     )
 
     GEMINI_MODEL: str = Field(
         default="gemini-2.5-flash",
-        description="Gemini model for all text generation and vision tasks.",
+        description="Legacy alias for GEMINI_VISION_MODEL (kept for backward compatibility).",
     )
+
+    @field_validator("GEMINI_VISION_MODEL")
+    @classmethod
+    def _validate_gemini_vision_model(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("GEMINI_VISION_MODEL cannot be empty.")
+        return cleaned
+
+    def get_gemini_vision_model(self) -> str:
+        """Return the configured image-capable Gemini model ID."""
+        return (self.GEMINI_VISION_MODEL or self.GEMINI_MODEL or "gemini-2.5-flash").strip()
 
     def get_gemini_api_keys(self) -> list[str]:
         """
-        Return the list of Gemini API keys for multi-key rotation.
-        Prefers GEMINI_API_KEYS (comma-separated) over single GEMINI_API_KEY.
+        Return the list of Gemini API keys (prefers GEMINI_API_KEY / GEMINI_API_KEYS).
+        Strips whitespace, removes empty values, and deduplicates while preserving order.
         """
-        if self.GEMINI_API_KEYS:
-            keys = [k.strip() for k in self.GEMINI_API_KEYS.split(",") if k.strip()]
-            if keys:
-                return keys
+        raw_sources: list[str] = []
         if self.GEMINI_API_KEY:
-            return [self.GEMINI_API_KEY]
-        return []
+            raw_sources.append(self.GEMINI_API_KEY)
+        if self.GEMINI_API_KEYS:
+            raw_sources.extend(self.GEMINI_API_KEYS.split(","))
+
+        keys: list[str] = []
+        seen: set[str] = set()
+        for raw in raw_sources:
+            cleaned = raw.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                keys.append(cleaned)
+        return keys
 
     # ------------------------------------------------------------------
     # External integrations

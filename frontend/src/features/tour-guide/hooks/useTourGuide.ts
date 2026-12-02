@@ -104,7 +104,7 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
     (result: LandmarkAnalysisResult) => {
       setIdentifiedLandmark(result);
       const narration = buildLandmarkNarration(
-        result.landmark_name,
+        result.landmark_name ?? "Unidentified landmark",
         result.historical_background
       );
       setMessages((prev) => addMessage(prev, "guide", narration));

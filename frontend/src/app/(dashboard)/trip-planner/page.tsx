@@ -68,6 +68,14 @@ export default function TripPlannerPage() {
 
         {/* Right: itinerary or placeholder */}
         <div>
+          {generationError && !isGenerating && (
+            <div
+              role="alert"
+              className="mb-4 rounded-2xl border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
+            >
+              {generationError}
+            </div>
+          )}
           {generatedTrip ? (
             <ItineraryView trip={generatedTrip} />
           ) : !isGenerating ? (

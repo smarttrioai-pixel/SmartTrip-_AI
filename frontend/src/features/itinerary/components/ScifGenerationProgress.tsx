@@ -47,7 +47,7 @@ const STEPS: Step[] = [
   { id: "restaurants", label: "Finding restaurants", icon: Utensils, durationMs: 1400 },
   { id: "budget", label: "Evaluating budget", icon: Wallet, durationMs: 1200 },
   { id: "route", label: "Optimising route", icon: Route, durationMs: 1200 },
-  { id: "reasoning", label: "Cognitive reasoning (Qwen AI)", icon: Sparkles, durationMs: 8000 },
+  { id: "reasoning", label: "Cognitive reasoning (Groq GPT-OSS)", icon: Sparkles, durationMs: 8000 },
   { id: "verify", label: "Final itinerary verification", icon: ClipboardCheck, durationMs: 2000 },
 ];
 

@@ -70,7 +70,7 @@ _JSON_INSTRUCTION = (
 _ERROR_MAP: dict[int, str] = {
     401: "Groq API authentication failed. Check GROQ_API_KEY.",
     403: "Groq API access denied. The model or endpoint may require a different plan.",
-    404: "Groq model not found. Check GROQ_MODEL environment variable.",
+    404: "Groq model not found. Check GROQ_ITINERARY_MODEL / GROQ_CHAT_MODEL / GROQ_FALLBACK_MODEL.",
     408: "Groq request timed out.",
     429: "Groq rate limit exceeded.",
     500: "Groq server error (500). The inference service is experiencing issues.",
@@ -83,24 +83,30 @@ class GroqProvider(BaseLLMProvider):
     Concrete LLM provider backed by the Groq Inference API.
 
     Uses Groq's OpenAI-compatible REST endpoint via the openai SDK.
-    Supports chat completion, JSON generation, streaming, and summarization.
-    All SDK errors are normalized to RuntimeError.
+    Supports model selection, structured JSON outputs, multi-turn chat,
+    streaming, and token-usage tracking. All SDK errors normalize to RuntimeError.
     """
 
-    def __init__(self, api_key: str, model: str) -> None:
-        if not api_key:
+    def __init__(self, api_key: str, model: str, *, timeout: float = 45.0) -> None:
+        if not api_key or not api_key.strip():
             raise RuntimeError(
                 "GROQ_API_KEY is not set. Provide a valid Groq API key."
             )
-        if not model:
-            raise RuntimeError("GROQ_MODEL is not set.")
+        if not model or not model.strip():
+            raise RuntimeError("Groq model identifier is not set.")
 
-        self._model = model
+        self._model = model.strip()
+        self._timeout = float(timeout)
+        # Disable SDK's implicit retries so LLMService controls backoff + fallback cleanly.
         self._client = AsyncOpenAI(
-            api_key=api_key,
+            api_key=api_key.strip(),
             base_url="https://api.groq.com/openai/v1",
+            timeout=self._timeout,
+            max_retries=0,
         )
-        logger.info("GroqProvider initialized with model=%s", model)
+        self.last_usage: dict[str, int] | None = None
+        self.total_tokens_used: int = 0
+        logger.info("GroqProvider initialized with model=%s timeout=%.1fs", self._model, self._timeout)
 
     # ------------------------------------------------------------------
     # BaseLLMProvider implementation
@@ -150,130 +156,91 @@ class GroqProvider(BaseLLMProvider):
         *,
         temperature: float = 0.2,
         max_tokens: int = 6000,
+        json_schema: dict | None = None,
+        schema_name: str = "smarttrip_response",
     ) -> str:
         """
         Generate a JSON response and return a clean, parseable JSON string.
 
-        Pipeline:
-          1. Add reasoning_effort="none" for Qwen/thinking models on Groq
-             so the model skips the <think> phase and writes only JSON.
-          2. Call Groq with response_format={"type": "json_object"}.
-             Falls back to plain completion on 400 (model doesn't support it).
-          3. Check content is not None/empty before attempting to parse.
-          4. Check finish_reason: raise immediately if "length" (truncated).
-          5. Log finish_reason, prompt_tokens, completion_tokens, total_tokens.
-          6. Strip any residual <think>...</think> blocks (defensive).
-          7. Strip markdown code fences (defensive).
-          8. Regex-extract the first complete JSON object.
-          9. Verify balanced braces (completeness guard).
-         10. Return the cleaned string; json.loads() is LLMService's job.
-
-        Raises:
-            RuntimeError: On API failures (401/403/404/408/429/500/503),
-                          on truncated output (finish_reason=length),
-                          on empty response, or on incomplete JSON after cleaning.
+        Supports Groq Structured Outputs (`response_format={"type": "json_schema", ...}`)
+        when `json_schema` is provided, gracefully degrading to `json_object` or plain
+        completion if the target model does not support strict json_schema or
+        `reasoning_effort`.
         """
         json_system_prompt = system_prompt + _JSON_INSTRUCTION
         messages = _build_messages(json_system_prompt, [], user_prompt)
         start = time.monotonic()
 
-        # Build extra kwargs. reasoning_effort="none" disables the thinking
-        # phase on Qwen3 and similar CoT models. Groq ignores this parameter
-        # for non-reasoning models, so it is safe to send unconditionally.
-        extra_kwargs: dict = {"reasoning_effort": "none"}
+        # Qwen reasoning models accept reasoning_effort="none"; OpenAI GPT-OSS models
+        # may reject "none" with 400/422. Try gracefully and strip if rejected.
+        extra_kwargs: dict = {}
+        if "qwen" in self._model.lower():
+            extra_kwargs["reasoning_effort"] = "none"
 
-        # Attempt with JSON-object mode first.
+        response_formats: list[dict | None] = []
+        if json_schema is not None:
+            response_formats.append({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name,
+                    "strict": True,
+                    "schema": json_schema,
+                },
+            })
+        response_formats.append({"type": "json_object"})
+        response_formats.append(None)
+
         response = None
-        try:
-            response = await self._client.chat.completions.create(
-                model=self._model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                response_format={"type": "json_object"},
-                **extra_kwargs,
-            )
-        except APIStatusError as exc:
-            if exc.status_code == 400:
-                # response_format not supported by this model — fall back.
-                logger.debug(
-                    "generate_json: response_format=json_object not supported "
-                    "for model=%s (400), falling back to plain completion.",
-                    self._model,
-                )
-                response = None
-            elif exc.status_code == 422:
-                # reasoning_effort not recognised — retry without it.
-                logger.debug(
-                    "generate_json: reasoning_effort not supported for "
-                    "model=%s (422), retrying without it.",
-                    self._model,
-                )
-                response = None
-                extra_kwargs = {}
-            else:
-                elapsed = time.monotonic() - start
-                raise self._normalize_status_error(exc, elapsed) from exc
-        except APITimeoutError as exc:
-            elapsed = time.monotonic() - start
-            logger.error(
-                "generate_json timed out | model=%s latency=%.3fs",
-                self._model, elapsed,
-            )
-            raise RuntimeError(
-                f"Groq request timed out for model={self._model}"
-            ) from exc
-        except APIConnectionError as exc:
-            elapsed = time.monotonic() - start
-            logger.error(
-                "generate_json connection failed | model=%s latency=%.3fs error=%s",
-                self._model, elapsed, exc,
-            )
-            raise RuntimeError(
-                f"Groq connection failed for model={self._model}: {exc}"
-            ) from exc
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            elapsed = time.monotonic() - start
-            logger.error(
-                "generate_json unexpected error | model=%s latency=%.3fs error=%s",
-                self._model, elapsed, exc,
-            )
-            raise RuntimeError(
-                f"Groq request failed for model={self._model}: {exc}"
-            ) from exc
-
-        # Fall back to plain completion if json_object mode was rejected.
-        if response is None:
+        for idx, fmt in enumerate(response_formats):
+            kwargs = dict(extra_kwargs)
+            if fmt is not None:
+                kwargs["response_format"] = fmt
             try:
                 response = await self._client.chat.completions.create(
                     model=self._model,
                     messages=messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    **extra_kwargs,
+                    **kwargs,
                 )
+                break
             except APIStatusError as exc:
+                # Try stripping reasoning_effort or degrading response_format only on 400/422
+                if exc.status_code in (400, 422) and idx < len(response_formats) - 1:
+                    if "reasoning_effort" in str(exc).lower() and "reasoning_effort" in extra_kwargs:
+                        extra_kwargs.pop("reasoning_effort", None)
+                    logger.debug(
+                        "generate_json: format %s rejected for model=%s (%d), trying fallback format.",
+                        fmt.get("type") if fmt else "plain",
+                        self._model,
+                        exc.status_code,
+                    )
+                    continue
                 elapsed = time.monotonic() - start
                 raise self._normalize_status_error(exc, elapsed) from exc
             except APITimeoutError as exc:
                 elapsed = time.monotonic() - start
-                raise RuntimeError(
-                    f"Groq request timed out for model={self._model}"
-                ) from exc
+                logger.error("generate_json timed out | model=%s latency=%.3fs", self._model, elapsed)
+                raise RuntimeError(f"Groq request timed out for model={self._model}") from exc
             except APIConnectionError as exc:
                 elapsed = time.monotonic() - start
-                raise RuntimeError(
-                    f"Groq connection failed for model={self._model}: {exc}"
-                ) from exc
+                logger.error(
+                    "generate_json connection failed | model=%s latency=%.3fs error=%s",
+                    self._model, elapsed, exc,
+                )
+                raise RuntimeError(f"Groq connection failed for model={self._model}: {exc}") from exc
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 elapsed = time.monotonic() - start
-                raise RuntimeError(
-                    f"Groq request failed for model={self._model}: {exc}"
-                ) from exc
+                logger.error(
+                    "generate_json unexpected error | model=%s latency=%.3fs error=%s",
+                    self._model, elapsed, exc,
+                )
+                raise RuntimeError(f"Groq request failed for model={self._model}: {exc}") from exc
+
+        if response is None:
+            raise RuntimeError(f"Groq failed to produce a response for model={self._model}")
 
         elapsed = time.monotonic() - start
 
@@ -291,6 +258,12 @@ class GroqProvider(BaseLLMProvider):
         # Log token usage + finish_reason for every call.
         usage = response.usage
         if usage:
+            self.last_usage = {
+                "prompt_tokens": int(usage.prompt_tokens or 0),
+                "completion_tokens": int(usage.completion_tokens or 0),
+                "total_tokens": int(usage.total_tokens or 0),
+            }
+            self.total_tokens_used += self.last_usage["total_tokens"]
             logger.info(
                 "generate_json finish | model=%s finish_reason=%s latency=%.3fs "
                 "prompt_tokens=%d completion_tokens=%d total_tokens=%d "
@@ -300,6 +273,7 @@ class GroqProvider(BaseLLMProvider):
                 max_tokens,
             )
         else:
+            self.last_usage = None
             logger.info(
                 "generate_json finish | model=%s finish_reason=%s latency=%.3fs "
                 "max_tokens_requested=%d (no usage data)",
@@ -504,6 +478,12 @@ class GroqProvider(BaseLLMProvider):
         # Log usage metrics
         usage = response.usage
         if usage:
+            self.last_usage = {
+                "prompt_tokens": int(usage.prompt_tokens or 0),
+                "completion_tokens": int(usage.completion_tokens or 0),
+                "total_tokens": int(usage.total_tokens or 0),
+            }
+            self.total_tokens_used += self.last_usage["total_tokens"]
             logger.info(
                 "Groq completion | model=%s finish_reason=%s latency=%.3fs "
                 "prompt_tokens=%d completion_tokens=%d total_tokens=%d",
@@ -515,6 +495,7 @@ class GroqProvider(BaseLLMProvider):
                 usage.total_tokens,
             )
         else:
+            self.last_usage = None
             logger.info(
                 "Groq completion | model=%s finish_reason=%s latency=%.3fs (no usage data)",
                 self._model, finish_reason, elapsed,

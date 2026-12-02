@@ -13,6 +13,11 @@ class GenerateItineraryRequest(BaseModel):
     interests: list[str] = Field(default_factory=list)
     # "any" means the planner must not assume flight/train/bus/car.
     transport: str = Field(default="any")
+    # Optional rich planning inputs (backward-compatible defaults)
+    starting_location: str | None = Field(default=None)
+    num_travelers: int = Field(default=1, ge=1, le=20)
+    accommodation_preference: str | None = Field(default=None)
+    food_preference: str | None = Field(default=None)
 
 
 class ExplanationResponse(BaseModel):
@@ -68,6 +73,9 @@ class Activity(BaseModel):
     place_types: list[str] | None = None     # Google types list
     verified: bool | None = None             # Verified by places provider
     place_provider: str | None = None        # "google" | "geoapify"
+    website: str | None = None
+    google_maps_url: str | None = None
+    business_status: str | None = None
     # Slot intent from Qwen (before enrichment overwrites title)
     slot_intent: str | None = None
     # Description correction metadata

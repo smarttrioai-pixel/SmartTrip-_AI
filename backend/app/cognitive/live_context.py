@@ -382,6 +382,21 @@ class CognitivePlanningContext:
     # --- Pipeline execution trace ---
     pipeline_stages: list[PipelineStage] = field(default_factory=list)
 
+    # --- Pre-LLM verified place candidates (Google Places / Geoapify) ---
+    candidate_attractions: list[dict[str, Any]] = field(default_factory=list)
+    candidate_restaurants: list[dict[str, Any]] = field(default_factory=list)
+    places_api_called: bool = False
+    places_provider_used: str = "none"
+    places_fallback_used: bool = False
+
+    # --- LLM execution & validation trace ---
+    llm_model_used: str = ""
+    llm_primary_model: str = ""
+    llm_provider: str = "groq"
+    llm_fallback_used: bool = False
+    llm_validation_passed: bool = True
+    llm_tokens_used: int = 0
+
     def add_agent_output(self, output: AgentOutput) -> None:
         self.agent_outputs.append(output)
 
@@ -425,6 +440,21 @@ class CognitivePlanningContext:
             "scif_constraints": self.scif_constraints,
             "agent_outputs": [a.to_dict() for a in self.agent_outputs],
             "pipeline_stages": [s.to_dict() for s in self.pipeline_stages],
+            "places": {
+                "api_called": self.places_api_called,
+                "provider_used": self.places_provider_used,
+                "fallback_used": self.places_fallback_used,
+                "attractions_retrieved": len(self.candidate_attractions),
+                "restaurants_retrieved": len(self.candidate_restaurants),
+            },
+            "llm": {
+                "provider": self.llm_provider,
+                "primary_model": self.llm_primary_model,
+                "model_used": self.llm_model_used,
+                "fallback_used": self.llm_fallback_used,
+                "validation_passed": self.llm_validation_passed,
+                "tokens_used": self.llm_tokens_used,
+            },
         }
 
 

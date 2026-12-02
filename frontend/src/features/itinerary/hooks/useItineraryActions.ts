@@ -11,7 +11,10 @@ export function useModifyItinerary(tripId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (payload: ModifyItineraryRequest) => tripApi.modifyItinerary(tripId, payload),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["trip", tripId] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["trip", tripId] });
+      queryClient.invalidateQueries({ queryKey: ["trips"] });
+    },
   });
 }
 
@@ -27,7 +30,10 @@ export function useReplaceActivity(tripId: string) {
   return useMutation({
     mutationFn: ({ activityId, payload }: { activityId: string, payload: ReplaceActivityRequest }) => 
       tripApi.replaceActivity(tripId, activityId, payload),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["trip", tripId] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["trip", tripId] });
+      queryClient.invalidateQueries({ queryKey: ["trips"] });
+    },
   });
 }
 
@@ -36,7 +42,10 @@ export function useMoveActivity(tripId: string) {
   return useMutation({
     mutationFn: ({ activityId, payload }: { activityId: string, payload: MoveActivityRequest }) => 
       tripApi.moveActivity(tripId, activityId, payload),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["trip", tripId] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["trip", tripId] });
+      queryClient.invalidateQueries({ queryKey: ["trips"] });
+    },
   });
 }
 
@@ -45,7 +54,10 @@ export function useRemoveActivity(tripId: string) {
   return useMutation({
     mutationFn: ({ activityId, dayNumber }: { activityId: string, dayNumber: number }) => 
       tripApi.removeActivity(tripId, activityId, dayNumber),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["trip", tripId] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["trip", tripId] });
+      queryClient.invalidateQueries({ queryKey: ["trips"] });
+    },
   });
 }
 
@@ -53,6 +65,9 @@ export function useReorderActivities(tripId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (payload: ReorderRequest) => tripApi.reorderActivities(tripId, payload),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["trip", tripId] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["trip", tripId] });
+      queryClient.invalidateQueries({ queryKey: ["trips"] });
+    },
   });
 }

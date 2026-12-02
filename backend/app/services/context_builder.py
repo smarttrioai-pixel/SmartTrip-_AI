@@ -25,7 +25,73 @@ from app.cognitive.memory_engine import MemoryContext
 from app.schemas.trip import GenerateItineraryRequest
 from app.models.user import UserPreferences
 
-ITINERARY_MAX_TOKENS = 8192   # Increased from 4500 — prevents JSON truncation in multi-day itineraries
+ITINERARY_MAX_TOKENS = 8192   # Prevents JSON truncation in multi-day itineraries
+
+# Strict JSON Schema for Groq Structured Outputs (planning intent)
+ITINERARY_INTENT_JSON_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "days": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "day_number": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "activities": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "time": {"type": "string"},
+                                "slot_intent": {"type": "string"},
+                                "place_query": {"type": "string"},
+                                "place_type_hint": {"type": "string"},
+                                "category": {
+                                    "type": "string",
+                                    "enum": [
+                                        "attraction",
+                                        "culture",
+                                        "nature",
+                                        "museum",
+                                        "meal",
+                                        "transport",
+                                        "shopping",
+                                        "sights",
+                                        "other",
+                                    ],
+                                },
+                                "meal_type": {"type": ["string", "null"]},
+                                "food_query": {"type": ["string", "null"]},
+                                "estimated_cost": {"type": "number"},
+                                "preferred_duration_minutes": {"type": "integer"},
+                                "reason": {"type": "string"},
+                            },
+                            "required": [
+                                "time",
+                                "slot_intent",
+                                "place_query",
+                                "place_type_hint",
+                                "category",
+                                "meal_type",
+                                "food_query",
+                                "estimated_cost",
+                                "preferred_duration_minutes",
+                                "reason",
+                            ],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["day_number", "title", "activities"],
+                "additionalProperties": False,
+            },
+        },
+        "estimated_total_cost": {"type": "number"},
+    },
+    "required": ["days", "estimated_total_cost"],
+    "additionalProperties": False,
+}
 
 
 class ContextBuilder:
@@ -120,9 +186,12 @@ class ContextBuilder:
             "You do NOT know actual place names, addresses, ratings, or opening hours. "
             "The Places API will find real places after you generate the intent.\n\n"
             "CRITICAL RULES:\n"
-            "1. Do NOT output real place names as titles. Output what KIND of place "
-            "   you want (slot_intent) and a search query (place_query).\n"
-            "2. Do NOT invent addresses, coordinates, ratings, reviews, or images.\n"
+            "1. Output what KIND of place you want (slot_intent) and an exact search "
+            "   query (place_query). When VERIFIED CANDIDATE PLACES are provided in the "
+            "   context below, anchor each place_query/food_query on those real verified "
+            "   places and their opening hours/categories.\n"
+            "2. Do NOT invent addresses, coordinates, ratings, reviews, opening hours, "
+            "   or images.\n"
             "3. For meals: specify the LOCAL FOOD TYPE and a food_query. "
             "   Do not use generic names like 'Local Restaurant' or 'Central Plaza'.\n"
             "4. Transport is a hard constraint. Only include an airport/flight "
@@ -166,11 +235,20 @@ class ContextBuilder:
         lines = [
             f"Destination: {request.destination}",
             f"Duration: {num_days} days ({request.start_date} to {request.end_date})",
+            f"Number of travelers: {getattr(request, 'num_travelers', 1) or 1}",
             f"Budget: {request.budget} {request.currency}",
             f"Travel style: {request.travel_style}",
             f"Transport: {request.transport or 'any'}",
             f"Interests: {', '.join(request.interests) if request.interests else 'general sightseeing'}",
         ]
+        if getattr(request, "starting_location", None):
+            lines.append(f"Starting location: {request.starting_location}")
+        effective_accommodation = getattr(request, "accommodation_preference", None) or preferences.accommodation
+        if effective_accommodation:
+            lines.append(f"Accommodation preference: {effective_accommodation}")
+        effective_food = getattr(request, "food_preference", None) or preferences.food_preference
+        if effective_food and effective_food != "no_preference":
+            lines.append(f"Food preference: {effective_food}")
         if preferences.interests:
             lines.append(f"User preference interests: {', '.join(preferences.interests)}")
         if preferences.transport and preferences.transport != "any" and request.transport == "any":
@@ -250,7 +328,57 @@ class ContextBuilder:
             for c in all_constraints:
                 lines.append(f"  CONSTRAINT: {c}")
 
-        # --- 4. Memory summary (safe, not raw embeddings) ---
+        # --- 4. Verified Candidate Places (pre-retrieved from Places API) ---
+        cand_attractions = getattr(ctx, "candidate_attractions", None) or []
+        cand_restaurants = getattr(ctx, "candidate_restaurants", None) or []
+        if cand_attractions or cand_restaurants:
+            places_provider = getattr(ctx, "places_provider_used", "google") or "google"
+            lines.append("")
+            lines.append(
+                f"=== VERIFIED CANDIDATE PLACES (from {places_provider} \u2014 "
+                "prefer these real places for place_query / food_query) ==="
+            )
+            for p in cand_attractions[:12]:
+                if not isinstance(p, dict):
+                    continue
+                name = p.get("name") or ""
+                if not name:
+                    continue
+                meta_parts = []
+                if p.get("category"):
+                    meta_parts.append(str(p["category"]))
+                if p.get("rating") is not None:
+                    rev = f" ({p['user_ratings_total']} reviews)" if p.get("user_ratings_total") else ""
+                    meta_parts.append(f"rating {p['rating']}{rev}")
+                if p.get("opening_hours"):
+                    meta_parts.append(f"hours: {p['opening_hours']}")
+                if p.get("address"):
+                    meta_parts.append(str(p["address"]))
+                if p.get("place_id"):
+                    meta_parts.append(f"id:{p['place_id']}")
+                meta_str = f" [{'; '.join(meta_parts)}]" if meta_parts else ""
+                lines.append(f"  ATTRACTION: {name}{meta_str}")
+
+            for r in cand_restaurants[:8]:
+                if not isinstance(r, dict):
+                    continue
+                name = r.get("name") or ""
+                if not name:
+                    continue
+                meta_parts = []
+                if r.get("category"):
+                    meta_parts.append(str(r["category"]))
+                if r.get("rating") is not None:
+                    rev = f" ({r['user_ratings_total']} reviews)" if r.get("user_ratings_total") else ""
+                    meta_parts.append(f"rating {r['rating']}{rev}")
+                if r.get("opening_hours"):
+                    meta_parts.append(f"hours: {r['opening_hours']}")
+                if r.get("address"):
+                    meta_parts.append(str(r["address"]))
+                meta_str = f" [{'; '.join(meta_parts)}]" if meta_parts else ""
+                lines.append(f"  RESTAURANT: {name}{meta_str}")
+
+        # --- 5. Memory summary (safe, not raw embeddings) ---
         if ctx.memory_summary:
             lines.append("")
             lines.append("=== USER MEMORY (from Firestore \u2014 past trip preferences) ===")

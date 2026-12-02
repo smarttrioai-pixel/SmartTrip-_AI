@@ -125,17 +125,21 @@ class ItineraryModifier:
             return {"success": False, "message": f"Activity not found: {activity_id}"}
 
         old = activities[idx]
-        new_activity_data.setdefault("id", str(uuid.uuid4()))
-        new_activity_data.setdefault("time", old.get("time", ""))
-        new_activity_data.setdefault("estimated_cost", old.get("estimated_cost", 0.0))
-        activities[idx] = new_activity_data
+        new_activity = dict(new_activity_data)
+        new_activity.setdefault("id", str(uuid.uuid4()))
+        new_activity.setdefault("time", old.get("time", ""))
+        new_activity.setdefault("estimated_cost", old.get("estimated_cost", 0.0))
+        new_activity.setdefault("description", old.get("description") or f"Visit {new_activity.get('title', 'place')}")
+        new_activity.setdefault("location", old.get("location") or trip.destination)
+        activities[idx] = new_activity
+        self._recalculate_travel_times(activities)
         day["activities"] = activities
 
         conflict = self.validate_schedule(activities)
         updated_trip = await self._persist(trip, days, user_id)
         return {
             "success": True,
-            "message": f"Replaced {old.get('title', 'activity')} with {new_activity_data.get('title', 'new place')}.",
+            "message": f"Replaced {old.get('title', 'activity')} with {new_activity.get('title', 'new place')}.",
             "updated_trip": updated_trip,
             "conflict": conflict,
         }
@@ -396,6 +400,32 @@ class ItineraryModifier:
                     f"({act.get('estimated_cost', 0)} · {act.get('category', '')})"
                 )
         return "\n".join(lines)
+
+    @staticmethod
+    def _recalculate_travel_times(activities: list[dict]) -> None:
+        """Estimate travel_time_minutes between consecutive activities when coordinates exist."""
+        import math
+
+        def _coords(act: dict) -> tuple[float, float] | None:
+            pe = act.get("place_enrichment") or {}
+            lat = pe.get("lat") if pe.get("lat") is not None else act.get("lat")
+            lon = pe.get("lon") if pe.get("lon") is not None else act.get("lon")
+            if lat is not None and lon is not None:
+                return float(lat), float(lon)
+            return None
+
+        for i in range(1, len(activities)):
+            prev_c = _coords(activities[i - 1])
+            curr_c = _coords(activities[i])
+            if prev_c and curr_c:
+                lat1, lon1 = map(math.radians, prev_c)
+                lat2, lon2 = map(math.radians, curr_c)
+                dlat = lat2 - lat1
+                dlon = lon2 - lon1
+                a = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+                dist_km = 6371.0 * 2 * math.asin(math.sqrt(a))
+                # Conservative urban average (~25 km/h → ~2.4 min/km, min 5 min)
+                activities[i]["travel_time_minutes"] = max(5, round(dist_km * 2.4))
 
     @staticmethod
     def _parse_time(time_str: str) -> int:

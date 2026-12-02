@@ -14,7 +14,6 @@ from reportlab.lib import colors
 from app.repositories.diary_repository import DiaryRepository
 from app.repositories.trip_repository import TripRepository
 from app.services.llm_service import LLMService
-from app.core.gemini import generate_json_from_image
 
 logger = logging.getLogger(__name__)
 
@@ -79,14 +78,19 @@ class DiaryService:
         description = "Analysis unavailable"
         if image_bytes:
             try:
-                system_prompt = (
-                    "Analyze this travel photo. Return a JSON object with a single field 'description' "
-                    "containing a short 1-2 sentence description of what is in the photo."
+                if hasattr(self._gemini, "describe_travel_photo"):
+                    ai_data = await self._gemini.describe_travel_photo(
+                        image_bytes=image_bytes, image_b64=image_b64
+                    )
+                else:
+                    ai_data = await self._gemini.analyze_landmark_image(
+                        image_bytes=image_bytes, image_b64=image_b64
+                    )
+                description = (
+                    ai_data.get("description")
+                    or ai_data.get("historical_background")
+                    or "Analysis unavailable"
                 )
-                ai_data = await generate_json_from_image(
-                    system_prompt=system_prompt, user_prompt="Describe this photo", image_bytes=image_bytes
-                )
-                description = ai_data.get("description", "Analysis unavailable")
             except Exception as e:
                 logger.warning(f"Photo analysis failed: {e}")
                 
@@ -112,49 +116,69 @@ class DiaryService:
             raise ValueError("Entry not found")
             
         system_prompt = (
-            f"Generate a {writing_style} travel diary entry based ONLY on the following actual data. "
-            "Do not invent any places, events, or experiences not listed here. "
-            "Return ONLY a JSON object with a single field 'story' containing the text."
+            f"Generate a {writing_style} travel diary entry based ONLY on the following recorded data. "
+            "Do not invent any places, events, expenses, or experiences not listed here. "
+            "Return ONLY a JSON object with a single field 'story' containing the readable diary narrative."
         )
-        
+
+        ratings_str = json.dumps(entry.get("ratings", {})) if entry.get("ratings") else "None"
         user_prompt = (
             f"Date: {entry.get('date')}\n"
-            f"Places visited: {', '.join(entry.get('places_visited', []))}\n"
-            f"Notes: {', '.join(entry.get('notes', []))}\n"
+            f"Places visited: {', '.join(entry.get('places_visited', [])) or 'None recorded'}\n"
+            f"Notes: {', '.join(entry.get('notes', [])) or 'None recorded'}\n"
             f"Expenses: {json.dumps(entry.get('expenses', []))}\n"
-            f"Photo descriptions: {', '.join([p.get('gemini_description', '') for p in entry.get('photos', [])])}\n"
+            f"Ratings & favourites: {ratings_str}\n"
+            f"Weather recorded: {entry.get('weather', 'Not recorded')}\n"
+            f"Photo descriptions (Gemini Vision): {', '.join([p.get('gemini_description', '') for p in entry.get('photos', [])]) or 'None'}\n"
         )
-        
+
         try:
-            ai_data = await self._llm.generate_json(system_prompt=system_prompt, user_prompt=user_prompt)
+            ai_data = await self._llm.generate_json(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                task="chat",
+                max_tokens=1536,
+            )
             story = ai_data.get("story", "")
         except Exception as e:
             story = f"Story generation failed: {e}"
-            
+
         return await self._diary.update_entry(trip_id, entry_id, user_id, {"ai_story": story, "writing_style": writing_style})
 
     async def generate_trip_story(self, trip_id: str, user_id: str) -> dict:
         trip = await self._trips.get_by_id(trip_id)
         entries = await self._diary.get_entries(trip_id, user_id)
-        
+
         system_prompt = (
             "Generate an end-of-trip story from the provided diary entries and trip metadata. "
-            "Only mention actual visited places and experiences from the diary entries. "
+            "Only mention actual visited places, notes, expenses, and photo descriptions recorded in the diary entries. "
             "Return ONLY a JSON object with fields 'title' and 'story'."
         )
-        
+
         all_places = []
+        all_notes = []
+        all_photos = []
         for e in entries:
             all_places.extend(e.get("places_visited", []))
-            
+            all_notes.extend(e.get("notes", []))
+            all_photos.extend([p.get("gemini_description", "") for p in e.get("photos", []) if p.get("gemini_description")])
+
         user_prompt = (
             f"Destination: {trip.destination if trip else 'Unknown'}\n"
-            f"Total days: {len(entries)}\n"
-            f"All places visited: {', '.join(all_places)}\n"
+            f"Dates: {f'{trip.start_date} to {trip.end_date}' if trip else 'Unknown'}\n"
+            f"Total days recorded: {len(entries)}\n"
+            f"All places visited: {', '.join(all_places) or 'None recorded'}\n"
+            f"Highlights & notes: {'; '.join(all_notes[:12]) or 'None recorded'}\n"
+            f"Photo moments: {'; '.join(all_photos[:10]) or 'None'}\n"
         )
-        
+
         try:
-            ai_data = await self._llm.generate_json(system_prompt=system_prompt, user_prompt=user_prompt)
+            ai_data = await self._llm.generate_json(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                task="chat",
+                max_tokens=2048,
+            )
         except Exception:
             ai_data = {"title": "Trip Summary", "story": "Failed to generate story."}
             

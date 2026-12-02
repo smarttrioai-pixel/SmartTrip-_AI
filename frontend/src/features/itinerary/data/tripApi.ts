@@ -38,9 +38,12 @@ interface PlaceEnrichmentDto {
   category?: string | null;
   source?: string | null;
   source_id?: string | null;
+  website?: string | null;
+  google_maps_url?: string | null;
 }
 
 interface ActivityDto {
+  id?: string | null;
   time: string;
   title: string;
   description: string;
@@ -60,6 +63,10 @@ interface ActivityDto {
   rating?: number | null;
   user_ratings_total?: number | null;
   slot_intent?: string | null;
+  place_types?: string[] | null;
+  website?: string | null;
+  google_maps_url?: string | null;
+  business_status?: string | null;
 }
 
 interface DayPlanDto {
@@ -68,7 +75,7 @@ interface DayPlanDto {
   activities: ActivityDto[];
 }
 
-interface TripDto {
+export interface TripDto {
   id: string;
   destination: string;
   start_date: string;
@@ -99,10 +106,12 @@ function toPlaceEnrichment(dto: PlaceEnrichmentDto): PlaceEnrichmentInline {
     category: dto.category,
     source: dto.source,
     sourceId: dto.source_id,
+    website: dto.website,
+    googleMapsUrl: dto.google_maps_url,
   };
 }
 
-function toTrip(dto: TripDto): Trip {
+export function toTrip(dto: TripDto): Trip {
   return {
     id: dto.id,
     destination: dto.destination,
@@ -118,6 +127,7 @@ function toTrip(dto: TripDto): Trip {
       dayNumber: day.day_number,
       title: day.title,
       activities: day.activities.map((a) => ({
+        id: a.id ?? null,
         time: a.time,
         title: a.title,
         description: a.description,
@@ -149,6 +159,10 @@ function toTrip(dto: TripDto): Trip {
         rating: a.rating,
         userRatingsTotal: a.user_ratings_total,
         slotIntent: a.slot_intent,
+        placeTypes: a.place_types,
+        website: a.website,
+        googleMapsUrl: a.google_maps_url,
+        businessStatus: a.business_status,
       })),
     })),
   };
@@ -237,7 +251,7 @@ export const tripApi = {
   ): Promise<ModifyItineraryResponse> {
     const { data } = await apiClient.delete<ModifyItineraryResponse>(
       `/trips/${tripId}/activities/${activityId}`,
-      { data: { day_number: dayNumber } }
+      { params: { day_number: dayNumber } }
     );
     return data;
   },

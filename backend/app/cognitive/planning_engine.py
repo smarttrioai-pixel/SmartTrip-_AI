@@ -73,8 +73,10 @@ SCIF Pipeline:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import timedelta, date
 
@@ -97,11 +99,16 @@ from app.cognitive.live_context_engine import LiveContextEngine
 from app.cognitive.memory_engine import MemoryEngine
 from app.cognitive.place_consistency import PlaceConsistencyValidator, get_place_consistency_validator
 from app.cognitive.recommendation_engine import RecommendationEngine
+from app.cognitive.remap_engine import ReMAPEngine
 from app.cognitive.risk_assessment_engine import RiskAssessmentEngine
 from app.cognitive.user_profile_engine import UserProfileEngine
 from app.integrations.navigation_service import NavigationService
 from app.schemas.trip import GenerateItineraryRequest
-from app.services.context_builder import ContextBuilder, ITINERARY_MAX_TOKENS
+from app.services.context_builder import (
+    ContextBuilder,
+    ITINERARY_INTENT_JSON_SCHEMA,
+    ITINERARY_MAX_TOKENS,
+)
 from app.services.itinerary_validator import normalize_days, sort_activities_in_days, _time_key
 from app.services.llm_service import LLMService
 from app.services.place_enrichment_service import PlaceEnrichmentService
@@ -110,27 +117,12 @@ logger = logging.getLogger(__name__)
 
 def _normalize_pre_enrichment(activity: dict, destination: str) -> None:
     """
-    Map Qwen's new intent-schema fields onto the required Activity schema
-    fields (title, description, location).
-
-    Qwen's new schema outputs:
-        slot_intent    → maps to  title      (if title missing)
-        reason         → maps to  description (if description missing)
-        place_query    → maps to  location    (if location missing)
-
-    Qwen's old schema outputs title/description/location directly.
-    Both schemas are supported simultaneously.
-
-    This function is called on every activity BEFORE enrichment so that:
-    - Non-enriched activities (transport, other) always have all fields.
-    - Enriched activities have valid fallbacks before overwriting.
-    - The Activity Pydantic model never sees a missing required field.
-
-    Rules:
-    - title:       slot_intent → title → place_query → category fallback
-    - description: reason → slot_intent summary → category fallback
-    - location:    existing location → destination (never empty)
+    Map LLM intent-schema fields onto the required Activity schema
+    fields (id, title, description, location).
     """
+    if not activity.get("id"):
+        activity["id"] = str(uuid.uuid4())
+
     # ---- title ----
     if not activity.get("title"):
         title_candidate = (
@@ -196,6 +188,7 @@ class PlanningEngine:
         live_context_engine: LiveContextEngine | None = None,
         place_consistency_validator: PlaceConsistencyValidator | None = None,
         scpm_repository=None,  # SCPMRepository | None
+        remap_engine: ReMAPEngine | None = None,
     ) -> None:
         self._profiles = user_profile_engine
         self._memory = memory_engine
@@ -207,6 +200,7 @@ class PlanningEngine:
         self._place_enrichment = place_enrichment_service
         self._llm = llm_service
         self._context_builder = context_builder
+        self._remap = remap_engine or ReMAPEngine(context_builder)
         self._live_context_engine = live_context_engine
         self._scpm_repository = scpm_repository  # optional; None = SCPM disabled
         self._consistency_validator = (
@@ -221,10 +215,21 @@ class PlanningEngine:
             budget_agent=BudgetAgent(),
             safety_agent=SafetyAgent(risk_engine),
             user_profile_engine=user_profile_engine,
+            place_enrichment_service=place_enrichment_service,
         )
 
     async def generate_plan(self, user_id: str, request: GenerateItineraryRequest) -> RawPlan:
         num_days = (request.end_date - request.start_date).days + 1
+        google_provider = (
+            getattr(self._place_enrichment, "_google", None)
+            or getattr(self._place_enrichment, "google", None)
+        )
+        raw_stats_before = (
+            google_provider.get_usage_stats()
+            if google_provider is not None and callable(getattr(google_provider, "get_usage_stats", None))
+            else None
+        )
+        google_stats_before = raw_stats_before if isinstance(raw_stats_before, dict) else None
 
         # ----------------------------------------------------------------
         # Stage 1: SCIF Orchestrator
@@ -257,10 +262,9 @@ class PlanningEngine:
         )
 
         # ----------------------------------------------------------------
-        # Stage 2: Context Builder → Qwen prompt (SCIF-enhanced)
-        # Uses build_planning_prompt_full() with CognitivePlanningContext
+        # Stage 2: ReMAP Reasoning + Context Builder → Groq prompt
         # ----------------------------------------------------------------
-        system_prompt, user_prompt = self._context_builder.build_planning_prompt_full(
+        system_prompt, user_prompt = self._remap.build_personalized_planning_prompt(
             planning_context=planning_ctx,
             request=request,
             num_days=num_days,
@@ -273,7 +277,7 @@ class PlanningEngine:
             component="ContextBuilder",
             status="ok",
             summary=(
-                f"Qwen prompt assembled with "
+                f"Personalized prompt assembled with "
                 f"{len(planning_ctx.all_constraints())} SCIF constraints, "
                 f"memory={'yes' if planning_ctx.memory_items > 0 else 'no'}, "
                 f"weather={'yes' if live_context.weather_by_date else 'no'}, "
@@ -283,31 +287,70 @@ class PlanningEngine:
         ))
 
         # ----------------------------------------------------------------
-        # Stage 3: LLM Service → Qwen 3.6 27B
+        # Stage 3: LLM Service → Groq GPT-OSS 120B (Qwen 3.8 27B fallback)
         # ----------------------------------------------------------------
         t_llm = time.monotonic()
         ai_result = await self._llm.generate_json(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             max_tokens=ITINERARY_MAX_TOKENS,
+            task="itinerary",
+            json_schema=ITINERARY_INTENT_JSON_SCHEMA,
+            schema_name="smarttrip_itinerary_intent",
         )
-        days = ai_result.get("days", [])
-        if not isinstance(days, list):
-            raise RuntimeError("LLM returned an invalid itinerary: days must be a list.")
+        days = ai_result.get("days") if isinstance(ai_result, dict) else None
 
+        # Controlled repair if structure is invalid (1 attempt max)
+        if not isinstance(days, list) or len(days) == 0:
+            logger.warning(
+                "LLM itinerary structural validation failed for %r — attempting controlled repair",
+                request.destination,
+            )
+            repair_prompt = (
+                "Fix the following itinerary JSON so it strictly contains a non-empty 'days' array "
+                "where each day has integer 'day_number', string 'title', and 'activities' array, "
+                "plus numeric 'estimated_total_cost'. Preserve all valid intent without inventing "
+                f"real addresses or coordinates.\n\nBroken JSON:\n{str(ai_result)[:4000]}"
+            )
+            ai_result = await self._llm.generate_json(
+                system_prompt=system_prompt,
+                user_prompt=repair_prompt,
+                max_tokens=ITINERARY_MAX_TOKENS,
+                task="itinerary",
+                json_schema=ITINERARY_INTENT_JSON_SCHEMA,
+                schema_name="smarttrip_itinerary_repair",
+            )
+            days = ai_result.get("days") if isinstance(ai_result, dict) else None
+            if not isinstance(days, list) or len(days) == 0:
+                planning_ctx.llm_validation_passed = False
+                raise RuntimeError(
+                    "LLM returned an invalid itinerary after controlled repair: 'days' must be a non-empty list."
+                )
+
+        planning_ctx.llm_validation_passed = True
+        exec_meta = getattr(self._llm, "last_execution_meta", None)
+        if exec_meta is not None:
+            planning_ctx.llm_provider = exec_meta.provider
+            planning_ctx.llm_primary_model = exec_meta.primary_model
+            planning_ctx.llm_model_used = exec_meta.model
+            planning_ctx.llm_fallback_used = exec_meta.fallback_used
+            planning_ctx.llm_tokens_used = exec_meta.total_tokens
+
+        model_label = planning_ctx.llm_model_used or "openai/gpt-oss-120b"
         llm_latency_ms = (time.monotonic() - t_llm) * 1000
-        total_activities = sum(len(d.get("activities", [])) for d in days)
+        total_activities = sum(len(d.get("activities", [])) for d in days if isinstance(d, dict))
         planning_ctx.add_stage(PipelineStage(
             stage_name="LLM_GENERATION",
-            component="LLMService/Qwen3.6-27B",
+            component=f"LLMService/{model_label}",
             status="ok",
             summary=(
-                f"Qwen generated candidate itinerary: "
-                f"{len(days)} days, {total_activities} activities."
+                f"{model_label} generated candidate itinerary: "
+                f"{len(days)} days, {total_activities} activities"
+                f"{' (fallback)' if planning_ctx.llm_fallback_used else ''}."
             ),
             latency_ms=llm_latency_ms,
             items=total_activities,
-            data_source="Groq/Qwen3.6-27B",
+            data_source=f"{planning_ctx.llm_provider}/{model_label}",
         ))
 
         # ----------------------------------------------------------------
@@ -333,6 +376,8 @@ class PlanningEngine:
 
         # ----------------------------------------------------------------
         # Stage 6: Place Enrichment (Google Primary → Geoapify Fallback)
+        # Fetch candidates CONCURRENTLY across all activities with bounded
+        # semaphore & timeout, then select unique verified places in order.
         # ----------------------------------------------------------------
         t_enrich = time.monotonic()
         used_place_ids: set[str] = set()
@@ -354,6 +399,22 @@ class PlanningEngine:
             ]
         user_prefs += list(preferences.interests or [])
 
+        # Resolve destination coords once (reuse NavigationAgent coords if present)
+        enrich_lat = planning_ctx.lat
+        enrich_lon = planning_ctx.lon
+        if enrich_lat is None or enrich_lon is None:
+            try:
+                geo = await asyncio.wait_for(
+                    self._place_enrichment._resolve_destination_coords(request.destination),
+                    timeout=8.0,
+                )
+                if geo:
+                    enrich_lat = geo["lat"]
+                    enrich_lon = geo["lon"]
+            except Exception as exc:
+                logger.warning("Stage 6 geocode failed for %r: %s", request.destination, exc)
+
+        enrich_slots: list[tuple[dict, str, str, str, str | None, str | None, bool]] = []
         for day in days:
             for activity in day.get("activities", []):
                 category = str(activity.get("category") or "").lower()
@@ -363,11 +424,9 @@ class PlanningEngine:
                 is_attraction = category in (
                     "attraction", "culture", "nature", "museum", "shopping", "sights"
                 )
-
                 if not (is_meal or is_attraction):
                     continue
 
-                # Read new Qwen intent fields (with fallback to old title field)
                 slot_intent = (
                     str(activity.get("slot_intent") or "")
                     or str(activity.get("title") or "")
@@ -377,88 +436,146 @@ class PlanningEngine:
                     or food_query
                     or slot_intent
                 )
-                place_type_hint = activity.get("place_type_hint")
-
-                # Use slot_intent as the display title until enrichment provides a real name
                 if not activity.get("title") and slot_intent:
                     activity["title"] = slot_intent
 
-                try:
-                    enriched = await self._place_enrichment.enrich_place(
-                        title=slot_intent,
-                        location_hint=str(activity.get("location") or ""),
+                enrich_slots.append((
+                    activity,
+                    "meal" if is_meal else category,
+                    slot_intent,
+                    place_query,
+                    meal_type,
+                    food_query,
+                    is_meal,
+                ))
+
+        candidate_results: list[tuple[bool, list] | None] = [None] * len(enrich_slots)
+        if enrich_slots and enrich_lat is not None and enrich_lon is not None:
+            sem = asyncio.Semaphore(5)
+
+            async def _fetch_slot(idx: int, slot_info):
+                activity, eff_cat, s_intent, p_query, m_type, f_query, _ = slot_info
+                async with sem:
+                    try:
+                        res = await asyncio.wait_for(
+                            self._place_enrichment.fetch_slot_candidates(
+                                title=s_intent,
+                                destination=request.destination,
+                                dest_lat=enrich_lat,
+                                dest_lon=enrich_lon,
+                                slot_intent=s_intent,
+                                place_query=p_query,
+                                category=eff_cat,
+                                meal_type=m_type,
+                                food_query=f_query,
+                            ),
+                            timeout=10.0,
+                        )
+                        candidate_results[idx] = res
+                    except Exception as exc:
+                        logger.warning(
+                            "Place candidate fetch failed for %r in %r: %s",
+                            s_intent, request.destination, exc,
+                        )
+
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*(_fetch_slot(i, s) for i, s in enumerate(enrich_slots))),
+                    timeout=20.0,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Stage 6 place candidate fetch hit 20s deadline for %r — continuing with partial results",
+                    request.destination,
+                )
+
+        for idx, slot_info in enumerate(enrich_slots):
+            activity, eff_cat, slot_intent, _p_query, meal_type, food_query, is_meal = slot_info
+            is_attraction = not is_meal
+            fetched = candidate_results[idx]
+            enriched: dict | None = None
+            if fetched is not None:
+                fetched_is_meal, candidates = fetched
+                enriched = self._place_enrichment.select_best_from_candidates(
+                    candidates,
+                    is_meal=fetched_is_meal,
+                    title=slot_intent,
+                    destination=request.destination,
+                    slot_intent=slot_intent,
+                    category=eff_cat,
+                    meal_type=meal_type,
+                    food_query=food_query,
+                    used_place_ids=used_place_ids,
+                    user_preferences=user_prefs,
+                )
+
+            if enriched and enriched.get("matched_place_name"):
+                if is_meal:
+                    label = str(meal_type).title() if meal_type else ""
+                    activity["title"] = (
+                        f"{label} at {enriched['matched_place_name']}" if label
+                        else enriched["matched_place_name"]
+                    )
+                else:
+                    activity["title"] = enriched["matched_place_name"]
+
+                activity["location"] = enriched.get("address") or enriched["matched_place_name"]
+                activity["place_enrichment"] = enriched
+
+                source_id = enriched.get("source_id") or enriched.get("place_id")
+                provider = enriched.get("provider_used", enriched.get("source", "unknown"))
+                activity["verified"] = True
+                activity["place_provider"] = provider
+                activity["place_id"] = source_id
+                activity["rating"] = enriched.get("rating")
+                activity["user_ratings_total"] = (
+                    enriched.get("user_ratings_total")
+                    if enriched.get("user_ratings_total") is not None
+                    else enriched.get("reviews_count")
+                )
+                activity["place_types"] = enriched.get("place_types")
+                activity["website"] = enriched.get("website")
+                activity["google_maps_url"] = enriched.get("google_maps_url")
+                activity["business_status"] = enriched.get("business_status")
+
+                if not activity.get("description") or activity.get("description") == activity.get("slot_intent"):
+                    category_label = (
+                        enriched.get("category") or ""
+                    ).replace("_", " ").title()
+                    activity["description"] = (
+                        activity.get("reason")
+                        or f"{category_label} in {request.destination}.".strip()
+                        or f"Visit {enriched['matched_place_name']} in {request.destination}."
+                    )
+
+                place_types = enriched.get("place_types") or []
+                if place_types and not is_meal:
+                    self._consistency_validator.validate_and_fix(
+                        activity,
+                        place_name=enriched["matched_place_name"],
+                        place_types=place_types,
                         destination=request.destination,
-                        slot_intent=slot_intent,
-                        place_query=place_query,
-                        place_type_hint=place_type_hint,
-                        category="meal" if is_meal else category,
-                        meal_type=meal_type,
-                        food_query=food_query,
-                        used_place_ids=used_place_ids,
-                        user_preferences=user_prefs,
+                        rating=enriched.get("rating"),
+                        address=enriched.get("address"),
                     )
-                except Exception as exc:
-                    logger.warning(
-                        "Place enrichment failed for %r in %r: %s",
-                        slot_intent, request.destination, exc,
-                    )
-                    enriched = None
 
-                if enriched and enriched.get("matched_place_name"):
-                    # --- Set title from verified Google/Geoapify place name ---
-                    if is_meal:
-                        label = str(meal_type).title() if meal_type else ""
-                        activity["title"] = (
-                            f"{label} at {enriched['matched_place_name']}" if label
-                            else enriched["matched_place_name"]
-                        )
-                    else:
-                        activity["title"] = enriched["matched_place_name"]
+                if source_id:
+                    used_place_ids.add(source_id)
 
-                    activity["location"] = enriched.get("address") or enriched["matched_place_name"]
-                    activity["place_enrichment"] = enriched
+                if "google" in provider:
+                    _provider_stats["google"] += 1
+                elif "geoapify" in provider:
+                    _provider_stats["geoapify"] += 1
+                if is_meal:
+                    _provider_stats["restaurants_found"] += 1
+                else:
+                    _provider_stats["attractions_found"] += 1
+                _provider_stats["verified"] += 1
 
-                    # description: keep Qwen reason if exists, else build from enrichment
-                    if not activity.get("description") or activity.get("description") == activity.get("slot_intent"):
-                        category_label = (
-                            enriched.get("category") or ""
-                        ).replace("_", " ").title()
-                        activity["description"] = (
-                            activity.get("reason")
-                            or f"{category_label} in {request.destination}.".strip()
-                            or f"Visit {enriched['matched_place_name']} in {request.destination}."
-                        )
-
-                    # --- Place/Activity Consistency Validation ---
-                    place_types = enriched.get("place_types") or []
-                    if place_types and not is_meal:
-                        self._consistency_validator.validate_and_fix(
-                            activity,
-                            place_name=enriched["matched_place_name"],
-                            place_types=place_types,
-                            destination=request.destination,
-                            rating=enriched.get("rating"),
-                            address=enriched.get("address"),
-                        )
-
-                    # Update dedup set
-                    source_id = enriched.get("source_id") or enriched.get("place_id")
-                    if source_id:
-                        used_place_ids.add(source_id)
-
-                    # Stats
-                    provider = enriched.get("provider_used", enriched.get("source", "unknown"))
-                    if "google" in provider:
-                        _provider_stats["google"] += 1
-                    elif "geoapify" in provider:
-                        _provider_stats["geoapify"] += 1
-                    if is_meal:
-                        _provider_stats["restaurants_found"] += 1
-                    else:
-                        _provider_stats["attractions_found"] += 1
-                    _provider_stats["verified"] += 1
-
-                elif is_attraction and enriched is None:
+            elif enriched is None:
+                activity["verified"] = False
+                activity["place_provider"] = "none"
+                if is_attraction:
                     activity["place_enrichment"] = {
                         "found": False,
                         "source": "google",
@@ -592,11 +709,72 @@ class PlanningEngine:
         # Stage 8: Build CognitiveContext for trace
         # Bridges old CognitiveContext trace format with new planning_ctx
         # ----------------------------------------------------------------
+        raw_stats_after = (
+            google_provider.get_usage_stats()
+            if google_provider is not None and callable(getattr(google_provider, "get_usage_stats", None))
+            else None
+        )
+        google_stats_after = raw_stats_after if isinstance(raw_stats_after, dict) else None
+
+        def _stat_delta(key: str) -> int:
+            if not (google_stats_after and google_stats_before):
+                return 0
+            after_v = google_stats_after.get(key, 0)
+            before_v = google_stats_before.get(key, 0)
+            if isinstance(after_v, (int, float)) and isinstance(before_v, (int, float)):
+                return max(0, int(after_v - before_v))
+            return 0
+
+        g_calls = _stat_delta("calls_made")
+        g_results = _stat_delta("results_returned")
+        g_errors = _stat_delta("errors")
+        g_latency_ms = _stat_delta("total_latency_ms")
+        raw_queries = google_stats_after.get("queries", []) if google_stats_after else []
+        g_queries = list(raw_queries[-10:]) if isinstance(raw_queries, (list, tuple)) else []
+        google_places_called = bool(
+            g_calls > 0 or getattr(planning_ctx, "places_api_called", False)
+        )
+        fallback_used = bool(
+            _provider_stats["geoapify"] > 0 or getattr(planning_ctx, "places_fallback_used", False)
+        )
+        provider_used_label = (
+            "google" if _provider_stats["google"] > 0 or (
+                getattr(planning_ctx, "places_provider_used", "none") == "google" and g_results > 0
+            )
+            else ("geoapify" if fallback_used else "none")
+        )
+        logger.info(
+            "GOOGLE_PLACES_PIPELINE_SUMMARY destination=%r google_called=%s calls=%d "
+            "results=%d google_verified=%d geoapify_fallback=%d rejected=%d errors=%d "
+            "latency_ms=%d pre_llm_attractions=%d pre_llm_restaurants=%d",
+            request.destination,
+            google_places_called,
+            g_calls,
+            g_results,
+            _provider_stats["google"],
+            _provider_stats["geoapify"],
+            _provider_stats["rejected"],
+            g_errors,
+            g_latency_ms,
+            len(getattr(planning_ctx, "candidate_attractions", []) or []),
+            len(getattr(planning_ctx, "candidate_restaurants", []) or []),
+        )
         _google_trace = {
-            "place_provider": (
-                "google" if _provider_stats["google"] > 0
-                else ("geoapify" if _provider_stats["geoapify"] > 0 else "none")
-            ),
+            "place_provider": provider_used_label,
+            "provider_used": provider_used_label,
+            "google_places_called": google_places_called,
+            "pre_llm_candidates": {
+                "attractions": len(getattr(planning_ctx, "candidate_attractions", []) or []),
+                "restaurants": len(getattr(planning_ctx, "candidate_restaurants", []) or []),
+            },
+            "calls_made": g_calls,
+            "queries": g_queries,
+            "results_returned": g_results,
+            "verified": _provider_stats["verified"],
+            "rejected": _provider_stats["rejected"],
+            "fallback_used": fallback_used,
+            "errors": g_errors,
+            "latency_ms": g_latency_ms,
             "candidate_stats": {
                 "attractions_found": _provider_stats["attractions_found"],
                 "restaurants_found": _provider_stats["restaurants_found"],
@@ -656,7 +834,7 @@ class PlanningEngine:
             scpm_metadata is not None and scpm_metadata.is_active
         ) or any(abs(v) > 0.05 for v in behavioral_weights.values())
 
-        for day in days:
+        async def _score_day(day: dict) -> None:
             scored_activities = await self._recommendations.score_and_rank(
                 day.get("activities", []),
                 preferences,
@@ -664,7 +842,7 @@ class PlanningEngine:
                 destination_lat=destination_lat,
                 destination_lon=destination_lon,
                 feature_weights=behavioral_weights,
-                scpm_metadata=scpm_metadata,  # None when SCPM inactive
+                scpm_metadata=scpm_metadata,
             )
             explained = []
             for scored in scored_activities:
@@ -674,6 +852,8 @@ class PlanningEngine:
                 explained.append(activity)
             explained.sort(key=lambda a: _time_key(str(a.get("time", ""))))
             day["activities"] = explained
+
+        await asyncio.gather(*(_score_day(day) for day in days))
 
 
         planning_ctx.add_stage(PipelineStage(

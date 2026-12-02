@@ -77,7 +77,7 @@ class TestWeatherBatchForecast:
         mock_resp = make_httpx_response(200, open_meteo_range_response(start, end))
 
         with patch("app.integrations.weather_service._http_get_with_retry",
-                   new=AsyncMock(return_value=mock_resp)) as mock_get:
+                   new=AsyncMock(return_value=(mock_resp, False))) as mock_get:
             svc = WeatherService()
             result = await svc.get_forecast_range(54.0, 78.0, start, end)
 
@@ -101,7 +101,7 @@ class TestWeatherBatchForecast:
 
         svc = WeatherService()
         with patch("app.integrations.weather_service._http_get_with_retry",
-                   new=AsyncMock(return_value=mock_resp)) as mock_get:
+                   new=AsyncMock(return_value=(mock_resp, False))) as mock_get:
             await svc.get_forecast_range(54.0, 78.0, start, end)
             # Second call — should use cache
             await svc.get_forecast_range(54.0, 78.0, start, end)
@@ -110,7 +110,7 @@ class TestWeatherBatchForecast:
 
     @pytest.mark.asyncio
     async def test_429_retry_with_backoff(self):
-        """HTTP 429 is retried up to 3 times with backoff before giving up."""
+        """HTTP 429 triggers rate-limit cooldown and returns unavailable."""
         from app.integrations import weather_service as ws
 
         call_count = 0
@@ -118,10 +118,7 @@ class TestWeatherBatchForecast:
         async def fake_http_get(url):
             nonlocal call_count
             call_count += 1
-            # All attempts return 429
-            resp = make_httpx_response(429)
-            resp.headers = {}
-            return resp
+            return None, True
 
         # Override the internal function directly
         original = ws._http_get_with_retry
@@ -150,7 +147,7 @@ class TestWeatherBatchForecast:
         end = start + timedelta(days=3)
 
         with patch("app.integrations.weather_service._http_get_with_retry",
-                   new=AsyncMock(return_value=None)):  # simulates total failure
+                   new=AsyncMock(return_value=(None, False))):  # simulates total failure
             svc = WeatherService()
             result = await svc.get_forecast_range(1.0, 1.0, start, end)
 
@@ -207,8 +204,8 @@ class TestLLMServiceRetries:
             with pytest.raises(RuntimeError, match="503|service unavailable"):
                 await svc.generate("sys", "user")
 
-        assert call_count == 4, (
-            f"Expected 4 calls (1 initial + 3 retries), got {call_count}"
+        assert call_count == 3, (
+            f"Expected 3 calls (1 initial + 2 retries), got {call_count}"
         )
 
     @pytest.mark.asyncio

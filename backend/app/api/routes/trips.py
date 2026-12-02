@@ -64,7 +64,13 @@ async def generate_itinerary(
     try:
         return await trip_service.generate_itinerary(current_user.id, payload)
     except RuntimeError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        msg = str(exc)
+        err_status = (
+            status.HTTP_504_GATEWAY_TIMEOUT
+            if "timed out" in msg.lower() or "deadline" in msg.lower()
+            else status.HTTP_503_SERVICE_UNAVAILABLE
+        )
+        raise HTTPException(status_code=err_status, detail=msg) from exc
 
 
 @router.get("", response_model=list[TripResponse])
@@ -130,7 +136,7 @@ async def modify_itinerary(
     trip_repo: Annotated[TripRepository, Depends(get_trip_repository)],
     modifier: Annotated[ItineraryModifier, Depends(get_itinerary_modifier)],
 ) -> ModifyItineraryResponse:
-    """Natural-language itinerary modification via OpenAI intent parsing."""
+    """Natural-language itinerary modification via Groq GPT-OSS intent parsing."""
     trip = await trip_repo.get_by_id(trip_id)
     if trip is None or trip.user_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trip not found.")
@@ -139,6 +145,71 @@ async def modify_itinerary(
         return ModifyItineraryResponse(**result)
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+
+async def _resolve_alternatives_response(
+    *,
+    trip_id: str,
+    activity_id: str,
+    day_number: int,
+    dislike_reason: str | None,
+    user_id: str,
+    trip_repo: TripRepository,
+    alt_service: AlternativeRecommendationService,
+) -> AlternativesResponse:
+    trip = await trip_repo.get_by_id(trip_id)
+    if trip is None or trip.user_id != user_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trip not found.")
+
+    activity = None
+    day_activities: list[dict] = []
+    for day in trip.days:
+        if day.get("day_number") == day_number:
+            day_activities = list(day.get("activities", []))
+            for act in day_activities:
+                if act.get("id") == activity_id or act.get("title", "")[:20] == activity_id[:20]:
+                    activity = act
+                    break
+
+    if activity is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Activity not found.")
+
+    surrounding = [a for a in day_activities if a is not activity]
+    try:
+        alternatives = await alt_service.get_alternatives(
+            activity=activity,
+            trip=trip.__dict__,
+            user_id=user_id,
+            limit=3,
+            dislike_reason=dislike_reason,
+            surrounding_activities=surrounding,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+    return AlternativesResponse(activity_id=activity_id, alternatives=alternatives)
+
+
+@router.get("/{trip_id}/activities/{activity_id}/alternatives", response_model=AlternativesResponse)
+async def get_alternatives_get(
+    trip_id: str,
+    activity_id: str,
+    day_number: int,
+    current_user: CurrentUser,
+    trip_repo: Annotated[TripRepository, Depends(get_trip_repository)],
+    alt_service: Annotated[AlternativeRecommendationService, Depends(get_alternatives_service)],
+    reason: str | None = None,
+) -> AlternativesResponse:
+    """Get 3 real verified alternative activities for a disliked activity (GET)."""
+    return await _resolve_alternatives_response(
+        trip_id=trip_id,
+        activity_id=activity_id,
+        day_number=day_number,
+        dislike_reason=reason,
+        user_id=current_user.id,
+        trip_repo=trip_repo,
+        alt_service=alt_service,
+    )
 
 
 @router.post("/{trip_id}/activities/{activity_id}/alternatives", response_model=AlternativesResponse)
@@ -150,34 +221,16 @@ async def get_alternatives(
     trip_repo: Annotated[TripRepository, Depends(get_trip_repository)],
     alt_service: Annotated[AlternativeRecommendationService, Depends(get_alternatives_service)],
 ) -> AlternativesResponse:
-    """Get 3 real verified alternative activities for a disliked activity."""
-    trip = await trip_repo.get_by_id(trip_id)
-    if trip is None or trip.user_id != current_user.id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trip not found.")
-
-    # Locate the activity
-    activity = None
-    for day in trip.days:
-        if day.get("day_number") == payload.day_number:
-            for act in day.get("activities", []):
-                if act.get("id") == activity_id or act.get("title", "")[:20] == activity_id[:20]:
-                    activity = act
-                    break
-
-    if activity is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Activity not found.")
-
-    try:
-        alternatives = await alt_service.get_alternatives(
-            activity=activity,
-            trip=trip.__dict__,
-            user_id=current_user.id,
-            limit=3,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-
-    return AlternativesResponse(activity_id=activity_id, alternatives=alternatives)
+    """Get 3 real verified alternative activities for a disliked activity (POST)."""
+    return await _resolve_alternatives_response(
+        trip_id=trip_id,
+        activity_id=activity_id,
+        day_number=payload.day_number,
+        dislike_reason=getattr(payload, "reason", None),
+        user_id=current_user.id,
+        trip_repo=trip_repo,
+        alt_service=alt_service,
+    )
 
 
 @router.post("/{trip_id}/activities/{activity_id}/replace", response_model=ModifyItineraryResponse)
@@ -190,22 +243,64 @@ async def replace_activity(
     modifier: Annotated[ItineraryModifier, Depends(get_itinerary_modifier)],
     alt_service: Annotated[AlternativeRecommendationService, Depends(get_alternatives_service)],
 ) -> ModifyItineraryResponse:
-    """Replace an activity with a chosen alternative (by place_id)."""
+    """Replace an activity with a chosen verified alternative (by place_id) and record feedback."""
     trip = await trip_repo.get_by_id(trip_id)
     if trip is None or trip.user_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trip not found.")
 
-    # Build new activity data from the chosen alternative
-    new_activity = {
+    old_activity = None
+    for day in trip.days:
+        if day.get("day_number") == payload.day_number:
+            for act in day.get("activities", []):
+                if act.get("id") == activity_id or act.get("title", "")[:20] == activity_id[:20]:
+                    old_activity = act
+                    break
+
+    new_activity: dict[str, Any] = {
         "title": payload.alternative_title,
         "place_id": payload.place_id,
-        "category": "attraction",
+        "description": f"Visit {payload.alternative_title} in {trip.destination}.",
+        "location": trip.destination,
+        "category": (old_activity or {}).get("category") or "attraction",
         "verified": True,
         "place_provider": "google",
     }
+
+    # Enrich with real place details when available so coordinates & travel time update accurately
+    try:
+        google_provider = getattr(alt_service._place_enrichment, "_google", None)
+        if google_provider and getattr(google_provider, "is_available", False) and payload.place_id:
+            details = await google_provider.get_place_details(payload.place_id)
+            if details:
+                new_activity["title"] = details.name or payload.alternative_title
+                new_activity["location"] = details.address or trip.destination
+                new_activity["rating"] = details.rating
+                new_activity["user_ratings_total"] = details.user_ratings_total
+                new_activity["place_enrichment"] = {
+                    "found": True,
+                    "matched_place_name": details.name,
+                    "place_id": details.place_id,
+                    "address": details.address,
+                    "lat": details.lat,
+                    "lon": details.lon,
+                    "rating": details.rating,
+                    "opening_hours": details.opening_hours,
+                    "source": "google",
+                    "verified": True,
+                }
+    except Exception:
+        pass
+
     result = await modifier.replace_activity(
         trip, payload.day_number, activity_id, new_activity, current_user.id
     )
+    if result.get("success"):
+        await alt_service.record_replacement_feedback(
+            user_id=current_user.id,
+            trip_id=trip_id,
+            rejected_activity=old_activity,
+            chosen_title=payload.alternative_title,
+        )
     return ModifyItineraryResponse(**result)
 
 

@@ -242,19 +242,29 @@ class PlaceConsistencyValidator:
 
         return activity
 
+    def is_operational(self, business_status: str | None) -> bool:
+        """Return False if place is explicitly marked closed permanently/temporarily."""
+        if not business_status:
+            return True
+        return business_status not in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY")
+
     def is_valid_attraction(
         self,
         place_types: list[str],
         slot_category: str,
+        business_status: str | None = None,
     ) -> bool:
         """
-        Check if this place is appropriate for the slot category.
+        Check if this place is appropriate for the slot category and operational.
 
         A restaurant is not a valid attraction.
         A temple is not a valid meal slot.
+        Closed businesses are rejected.
 
         Returns True if the place type is appropriate for the slot.
         """
+        if not self.is_operational(business_status):
+            return False
         if not place_types:
             return True  # can't verify → allow (conservative)
 

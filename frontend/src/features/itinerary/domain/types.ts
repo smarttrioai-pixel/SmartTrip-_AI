@@ -29,6 +29,8 @@ export interface PlaceEnrichmentInline {
   category?: string | null;
   source?: string | null;
   sourceId?: string | null;
+  website?: string | null;
+  googleMapsUrl?: string | null;
 }
 
 export interface ActivityAlternative {
@@ -71,7 +73,11 @@ export interface Activity {
   placeId?: string | null;          // Google place_id
   rating?: number | null;           // 0-5 Google rating
   userRatingsTotal?: number | null; // Google review count
-  slotIntent?: string | null;       // Qwen-generated intent before enrichment
+  slotIntent?: string | null;       // AI-generated intent before enrichment
+  placeTypes?: string[] | null;
+  website?: string | null;
+  googleMapsUrl?: string | null;
+  businessStatus?: string | null;
   duration_minutes?: number | null;
   travel_time_minutes?: number | null;
   travel_mode?: string | null;

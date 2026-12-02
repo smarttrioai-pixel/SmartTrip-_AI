@@ -10,7 +10,14 @@ export function useAnalyzeLandmark() {
 
 export function useAskLandmarkQA() {
   return useMutation({
-    mutationFn: ({ landmarkName, question }: { landmarkName: string; question: string }) =>
-      exploreApi.askQuestion(landmarkName, question),
+    mutationFn: ({
+      landmarkName,
+      question,
+      imageB64,
+    }: {
+      landmarkName: string;
+      question: string;
+      imageB64?: string;
+    }) => exploreApi.askQuestion(landmarkName, question, imageB64),
   });
 }

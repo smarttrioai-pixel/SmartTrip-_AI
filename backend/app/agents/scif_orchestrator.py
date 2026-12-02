@@ -26,6 +26,7 @@ Key design principles:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import date
@@ -64,6 +65,7 @@ class SCIFOrchestrator:
         budget_agent: BudgetAgent,
         safety_agent: SafetyAgent,
         user_profile_engine: UserProfileEngine,
+        place_enrichment_service=None,
     ) -> None:
         self._memory = memory_agent
         self._weather = weather_agent
@@ -71,6 +73,7 @@ class SCIFOrchestrator:
         self._budget = budget_agent
         self._safety = safety_agent
         self._profiles = user_profile_engine
+        self._place_enrichment = place_enrichment_service
 
     async def run(
         self,
@@ -110,12 +113,21 @@ class SCIFOrchestrator:
         )
 
         # ----------------------------------------------------------------
-        # Stage: User Profile (UserProfileEngine — not a separate agent)
+        # Per-agent timeout (seconds). Keeps one slow external API from
+        # blocking the entire pipeline.
+        # ----------------------------------------------------------------
+        _AGENT_TIMEOUT = 15.0
+
+        # ----------------------------------------------------------------
+        # Stage: User Profile (must run first — preferences feed other agents)
         # ----------------------------------------------------------------
         t0 = time.monotonic()
         preferences: UserPreferences
         try:
-            preferences = await self._profiles.get_preferences(user_id)
+            preferences = await asyncio.wait_for(
+                self._profiles.get_preferences(user_id),
+                timeout=_AGENT_TIMEOUT,
+            )
             ctx.food_preference = preferences.food_preference or "no_preference"
             ctx.accommodation = preferences.accommodation or "hotel"
             ctx.profile_interests = list(preferences.interests or [])
@@ -142,13 +154,137 @@ class SCIFOrchestrator:
         ))
 
         # ----------------------------------------------------------------
-        # NavigationAgent — destination coordinates
+        # Run all remaining agents CONCURRENTLY.
+        # NavigationAgent, MemoryAgent, WeatherAgent, BudgetAgent, SafetyAgent
+        # are all independent — no data dependency between them at this stage.
+        # Running them in parallel reduces Stage 1 latency from
+        # sum(agents) → max(slowest_agent).
         # ----------------------------------------------------------------
-        t0 = time.monotonic()
-        lat, lon, nav_constraints, nav_output = await self._navigation.resolve_destination(
-            destination=destination,
-            transport=transport or ctx.profile_transport,
+        base_query = (
+            f"Trip to {destination} for {num_days} days, "
+            f"budget {budget} {currency}, "
+            f"style {travel_style}, "
+            f"interests: {', '.join(interests) or 'general'}"
         )
+
+        async def _run_navigation():
+            try:
+                return await asyncio.wait_for(
+                    self._navigation.resolve_destination(
+                        destination=destination,
+                        transport=transport or ctx.profile_transport,
+                    ),
+                    timeout=_AGENT_TIMEOUT,
+                )
+            except Exception as exc:
+                logger.warning("SCIF NavigationAgent failed: %s", exc)
+                from app.cognitive.live_context import AgentOutput
+                return (
+                    None, None, [],
+                    AgentOutput(
+                        agent_name="NavigationAgent",
+                        status="error",
+                        data_source="Geoapify",
+                        contribution_summary=f"Navigation failed: {exc}",
+                        items_returned=0,
+                        latency_ms=0.0,
+                        details={"error": str(exc)},
+                    ),
+                )
+
+        async def _run_memory():
+            try:
+                return await asyncio.wait_for(
+                    self._memory.retrieve(user_id=user_id, query=base_query),
+                    timeout=_AGENT_TIMEOUT,
+                )
+            except Exception as exc:
+                logger.warning("SCIF MemoryAgent failed: %s", exc)
+                from app.cognitive.live_context import AgentOutput
+                return (
+                    None,
+                    AgentOutput(
+                        agent_name="MemoryAgent",
+                        status="error",
+                        data_source="Firestore/memory_longterm",
+                        contribution_summary=f"Memory retrieval failed: {exc}",
+                        items_returned=0,
+                        latency_ms=0.0,
+                    ),
+                )
+
+        async def _run_budget():
+            try:
+                return await asyncio.wait_for(
+                    self._budget.analyze(
+                        total_budget=budget,
+                        currency=currency,
+                        num_days=num_days,
+                        travel_style=travel_style,
+                    ),
+                    timeout=_AGENT_TIMEOUT,
+                )
+            except Exception as exc:
+                logger.warning("SCIF BudgetAgent failed: %s", exc)
+                from app.cognitive.live_context import AgentOutput
+                from app.agents.budget_agent import BudgetContext
+                return (
+                    BudgetContext(total_budget=budget, currency=currency, constraints=[]),
+                    AgentOutput(
+                        agent_name="BudgetAgent",
+                        status="error",
+                        data_source="internal_calculation",
+                        contribution_summary=f"Budget analysis failed: {exc}",
+                        items_returned=0,
+                        latency_ms=0.0,
+                    ),
+                )
+
+        async def _run_safety():
+            try:
+                return await asyncio.wait_for(
+                    self._safety.pre_check(
+                        destination=destination,
+                        travel_style=travel_style,
+                        interests=interests,
+                    ),
+                    timeout=_AGENT_TIMEOUT,
+                )
+            except Exception as exc:
+                logger.warning("SCIF SafetyAgent failed: %s", exc)
+                from app.cognitive.live_context import AgentOutput
+                return (
+                    None, [],
+                    AgentOutput(
+                        agent_name="SafetyAgent",
+                        status="error",
+                        data_source="internal_heuristic",
+                        contribution_summary=f"Safety check failed: {exc}",
+                        items_returned=0,
+                        latency_ms=0.0,
+                    ),
+                )
+
+        t_concurrent = time.monotonic()
+        (
+            nav_result,
+            mem_result,
+            budget_result,
+            safety_result,
+        ) = await asyncio.gather(
+            _run_navigation(),
+            _run_memory(),
+            _run_budget(),
+            _run_safety(),
+        )
+        concurrent_latency_ms = (time.monotonic() - t_concurrent) * 1000
+        logger.info(
+            "SCIF_CONCURRENT_AGENTS_COMPLETE latency_ms=%.0f",
+            concurrent_latency_ms,
+        )
+
+        # Unpack NavigationAgent results
+        lat, lon, nav_constraints, nav_output = nav_result
         ctx.lat = lat
         ctx.lon = lon
         ctx.geocode_source = "Geoapify" if lat is not None else "unavailable"
@@ -158,25 +294,13 @@ class SCIFOrchestrator:
             component="NavigationAgent",
             status=nav_output.status,
             summary=nav_output.contribution_summary,
-            latency_ms=(time.monotonic() - t0) * 1000,
+            latency_ms=getattr(nav_output, "latency_ms", 0.0),
             items=1 if lat is not None else 0,
             data_source="Geoapify",
         ))
 
-        # ----------------------------------------------------------------
-        # MemoryAgent — persistent user memory (Firestore)
-        # ----------------------------------------------------------------
-        t0 = time.monotonic()
-        base_query = (
-            f"Trip to {destination} for {num_days} days, "
-            f"budget {budget} {currency}, "
-            f"style {travel_style}, "
-            f"interests: {', '.join(interests) or 'general'}"
-        )
-        memory_ctx, memory_output = await self._memory.retrieve(
-            user_id=user_id,
-            query=base_query,
-        )
+        # Unpack MemoryAgent results
+        memory_ctx, memory_output = mem_result
         if memory_ctx:
             ctx.memory_items = len(memory_ctx.relevant_preferences)
             ctx.memory_summary = memory_ctx.as_prompt_context()
@@ -194,24 +318,122 @@ class SCIFOrchestrator:
             component="MemoryAgent",
             status=memory_output.status,
             summary=memory_output.contribution_summary,
-            latency_ms=(time.monotonic() - t0) * 1000,
+            latency_ms=getattr(memory_output, "latency_ms", 0.0),
             items=ctx.memory_items,
             data_source="Firestore/memory_longterm",
         ))
 
         # ----------------------------------------------------------------
-        # WeatherAgent — Open-Meteo forecast for travel dates
+        # WeatherAgent + PlaceAgent (Pre-LLM Google Places / Geoapify) run
+        # concurrently after NavigationAgent resolves destination lat/lon.
         # ----------------------------------------------------------------
         t0 = time.monotonic()
-        live_ctx, weather_constraints, weather_output = (
-            await self._weather.fetch_and_constrain(
-                destination=destination,
-                lat=lat,
-                lon=lon,
-                start_date=start_date,
-                end_date=end_date,
-            )
+
+        async def _run_weather():
+            try:
+                return await asyncio.wait_for(
+                    self._weather.fetch_and_constrain(
+                        destination=destination,
+                        lat=lat,
+                        lon=lon,
+                        start_date=start_date,
+                        end_date=end_date,
+                    ),
+                    timeout=_AGENT_TIMEOUT,
+                )
+            except Exception as exc:
+                logger.warning("SCIF WeatherAgent failed: %s", exc)
+                from app.cognitive.live_context import AgentOutput, LiveContext
+                return (
+                    LiveContext(),
+                    [],
+                    AgentOutput(
+                        agent_name="WeatherAgent",
+                        status="error",
+                        data_source="Open-Meteo",
+                        contribution_summary=f"Weather fetch failed: {exc}",
+                        items_returned=0,
+                        latency_ms=(time.monotonic() - t0) * 1000,
+                        details={"error": str(exc)},
+                    ),
+                )
+
+        async def _run_places_pre_llm():
+            if self._place_enrichment is None:
+                return None
+            try:
+                return await asyncio.wait_for(
+                    self._place_enrichment.retrieve_destination_candidates(
+                        destination=destination,
+                        dest_lat=lat,
+                        dest_lon=lon,
+                        interests=list(dict.fromkeys(list(interests) + ctx.profile_interests)),
+                        food_preference=ctx.food_preference,
+                    ),
+                    timeout=_AGENT_TIMEOUT,
+                )
+            except Exception as exc:
+                logger.warning("SCIF pre-LLM PlaceAgent failed: %s", exc)
+                return None
+
+        (live_ctx, weather_constraints, weather_output), places_res = await asyncio.gather(
+            _run_weather(),
+            _run_places_pre_llm(),
         )
+
+        if places_res is not None:
+            def _serialize_cand(c) -> dict:
+                return {
+                    "place_id": c.place_id,
+                    "name": c.name,
+                    "category": (c.types[0] if c.types else "place"),
+                    "types": c.types[:4],
+                    "address": c.address,
+                    "lat": c.lat,
+                    "lon": c.lon,
+                    "rating": c.rating,
+                    "user_ratings_total": c.user_ratings_total,
+                    "opening_hours": c.opening_hours,
+                    "business_status": c.business_status,
+                    "google_maps_url": getattr(c, "google_maps_url", None),
+                    "website": getattr(c, "website", None),
+                    "source": c.source,
+                }
+
+            ctx.candidate_attractions = [_serialize_cand(c) for c in places_res.get("attractions", [])]
+            ctx.candidate_restaurants = [_serialize_cand(c) for c in places_res.get("restaurants", [])]
+            ctx.places_api_called = bool(places_res.get("google_called", False))
+            ctx.places_provider_used = str(places_res.get("provider_used", "none"))
+            ctx.places_fallback_used = bool(places_res.get("fallback_used", False))
+
+            total_places = len(ctx.candidate_attractions) + len(ctx.candidate_restaurants)
+            places_status = "ok" if total_places > 0 else "unavailable"
+            places_summary = (
+                f"Retrieved {len(ctx.candidate_attractions)} attractions and "
+                f"{len(ctx.candidate_restaurants)} restaurants via {ctx.places_provider_used}."
+            )
+            ctx.add_agent_output(AgentOutput(
+                agent_name="PlaceAgent",
+                status=places_status,
+                data_source=ctx.places_provider_used,
+                contribution_summary=places_summary,
+                items_returned=total_places,
+                latency_ms=float(places_res.get("latency_ms", 0.0)),
+                details={
+                    "google_called": ctx.places_api_called,
+                    "fallback_used": ctx.places_fallback_used,
+                    "queries": places_res.get("queries", []),
+                },
+            ))
+            ctx.add_stage(PipelineStage(
+                stage_name="PLACES_RETRIEVAL",
+                component="PlaceEnrichmentService",
+                status=places_status,
+                summary=places_summary,
+                latency_ms=float(places_res.get("latency_ms", 0.0)),
+                items=total_places,
+                data_source=ctx.places_provider_used,
+            ))
         ctx.live_context = live_ctx
         ctx.weather_constraints = weather_constraints
         ctx.add_agent_output(weather_output)
@@ -225,16 +447,8 @@ class SCIFOrchestrator:
             data_source="Open-Meteo",
         ))
 
-        # ----------------------------------------------------------------
-        # BudgetAgent — deterministic budget analysis
-        # ----------------------------------------------------------------
-        t0 = time.monotonic()
-        budget_ctx, budget_output = await self._budget.analyze(
-            total_budget=budget,
-            currency=currency,
-            num_days=num_days,
-            travel_style=travel_style,
-        )
+        # Unpack BudgetAgent results
+        budget_ctx, budget_output = budget_result
         ctx.budget_context = budget_ctx
         ctx.add_agent_output(budget_output)
         ctx.add_stage(PipelineStage(
@@ -242,27 +456,20 @@ class SCIFOrchestrator:
             component="BudgetAgent",
             status=budget_output.status,
             summary=budget_output.contribution_summary,
-            latency_ms=(time.monotonic() - t0) * 1000,
-            items=len(budget_ctx.constraints),
+            latency_ms=getattr(budget_output, "latency_ms", 0.0),
+            items=len(getattr(budget_ctx, "constraints", [])),
             data_source="internal_calculation",
         ))
 
-        # ----------------------------------------------------------------
-        # SafetyAgent — heuristic safety check
-        # ----------------------------------------------------------------
-        t0 = time.monotonic()
-        _, safety_constraints, safety_output = await self._safety.pre_check(
-            destination=destination,
-            travel_style=travel_style,
-            interests=interests,
-        )
+        # Unpack SafetyAgent results
+        _, safety_constraints, safety_output = safety_result
         ctx.add_agent_output(safety_output)
         ctx.add_stage(PipelineStage(
             stage_name="SAFETY_CHECK",
             component="SafetyAgent",
             status=safety_output.status,
             summary=safety_output.contribution_summary,
-            latency_ms=(time.monotonic() - t0) * 1000,
+            latency_ms=getattr(safety_output, "latency_ms", 0.0),
             items=len(safety_constraints),
             data_source="internal_heuristic",
         ))
@@ -286,7 +493,7 @@ class SCIFOrchestrator:
                 f"SCIF Pass 1 complete. "
                 f"Total constraints: {len(ctx.all_constraints())} "
                 f"(weather={len(weather_constraints)}, "
-                f"budget={len(budget_ctx.constraints)}, "
+                f"budget={len(getattr(budget_ctx, 'constraints', []))}, "
                 f"navigation={len(nav_constraints)}, "
                 f"safety={len(safety_constraints)}, "
                 f"profile={len(scif_constraints)})."

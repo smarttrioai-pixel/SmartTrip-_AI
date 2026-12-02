@@ -22,120 +22,61 @@ All SDK errors are normalized to RuntimeError before returning.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import AsyncIterator
 
 from google import genai
-from google.genai import errors, types
+from google.genai import types
 
 from app.services.providers.base import BaseLLMProvider
+from app.services.providers.gemini_key_manager import (
+    GeminiKeyManager,
+    get_gemini_key_manager,
+)
 
 logger = logging.getLogger(__name__)
 
-# HTTP status codes / error codes that indicate quota exhaustion → rotate key
-_QUOTA_CODES = {429, 503, 8}  # 8 = gRPC RESOURCE_EXHAUSTED
-
-
-def _is_quota_error(exc: Exception) -> bool:
-    """Return True if the exception is a rate-limit / quota error."""
-    if isinstance(exc, errors.APIError):
-        code = getattr(exc, "code", None)
-        if code in _QUOTA_CODES:
-            return True
-        msg = str(exc).lower()
-        if any(kw in msg for kw in ("quota", "rate limit", "resource_exhausted", "429")):
-            return True
-    # Catch plain RuntimeError wrapping quota messages (should not happen, but safety net)
-    msg = str(exc).lower()
-    return any(kw in msg for kw in ("quota", "rate limit", "resource_exhausted", "429"))
+# Per-call timeout: prevents a hung Gemini request from blocking forever.
+_CALL_TIMEOUT_SECONDS = 60.0
 
 
 class GeminiTextProvider(BaseLLMProvider):
     """
     Concrete LLM provider backed by the Google Gemini generative API.
 
-    Supports multiple API keys with automatic rotation on quota/rate-limit errors.
-    Wraps only text-generation endpoints. Vision/multimodal capabilities
-    remain in app/integrations/gemini_vision_service.py.
+    Delegates key selection, multi-key rotation, cooldown tracking, and
+    invalid-key handling to the centralized GeminiKeyManager.
     """
 
-    def __init__(self, api_keys: list[str], model: str) -> None:
-        if not api_keys:
-            raise RuntimeError(
-                "No Gemini API keys provided. Set GEMINI_API_KEYS (comma-separated) "
-                "or GEMINI_API_KEY in your .env file."
-            )
+    def __init__(
+        self,
+        api_keys: list[str] | None = None,
+        model: str = "gemini-2.5-flash",
+        key_manager: GeminiKeyManager | None = None,
+    ) -> None:
         if not model:
             raise RuntimeError("GEMINI_MODEL is not set.")
 
-        self._model = model
-        # Build one client per key for clean key isolation
-        self._clients: list[genai.Client] = [
-            genai.Client(api_key=key.strip()) for key in api_keys if key.strip()
-        ]
-        self._num_keys = len(self._clients)
-        self._current_key_index = 0
+        self._model = model.strip()
+        if key_manager is not None:
+            self._key_manager = key_manager
+        elif api_keys is not None:
+            self._key_manager = GeminiKeyManager(api_keys)
+        else:
+            self._key_manager = get_gemini_key_manager()
+
         logger.info(
             "GeminiTextProvider initialized: model=%s, keys=%d",
-            model,
-            self._num_keys,
+            self._model,
+            self._key_manager.num_keys,
         )
-
-    # ------------------------------------------------------------------
-    # Key rotation helpers
-    # ------------------------------------------------------------------
-
-    def _client(self) -> genai.Client:
-        """Return the currently active client."""
-        return self._clients[self._current_key_index]
-
-    def _rotate_key(self) -> bool:
-        """Rotate to the next key. Returns False if all keys exhausted."""
-        next_index = (self._current_key_index + 1) % self._num_keys
-        if next_index == self._current_key_index and self._num_keys > 1:
-            return False  # already wrapped around
-        if self._num_keys == 1:
-            return False  # only one key, cannot rotate
-        logger.warning(
-            "GeminiTextProvider: key[%d] quota exhausted → rotating to key[%d]",
-            self._current_key_index,
-            next_index,
-        )
-        self._current_key_index = next_index
-        return True
 
     async def _call_with_rotation(self, coro_factory) -> str:
-        """
-        Execute coro_factory(client) for each available key, rotating on quota errors.
-        coro_factory receives the active genai.Client and returns a coroutine.
-        """
-        start_index = self._current_key_index
-        attempts = 0
-        while attempts < self._num_keys:
-            try:
-                return await coro_factory(self._client())
-            except Exception as exc:
-                if _is_quota_error(exc) and self._num_keys > 1:
-                    rotated = self._rotate_key()
-                    if not rotated or self._current_key_index == start_index:
-                        raise RuntimeError(
-                            f"All {self._num_keys} Gemini API keys are quota-exhausted. "
-                            "Add more keys to GEMINI_API_KEYS."
-                        ) from exc
-                    attempts += 1
-                    continue
-                # Non-quota error — normalize and re-raise
-                if isinstance(exc, errors.APIError):
-                    raise RuntimeError(
-                        f"Gemini API error ({exc.code}): {exc.message}"
-                    ) from exc
-                if isinstance(exc, asyncio.TimeoutError):
-                    raise RuntimeError("Gemini request timed out") from exc
-                raise RuntimeError(f"Gemini request failed: {exc}") from exc
-        raise RuntimeError(
-            f"All {self._num_keys} Gemini API keys are quota-exhausted. "
-            "Add more keys to GEMINI_API_KEYS."
+        """Execute coro_factory(client) via the centralized GeminiKeyManager."""
+        return await self._key_manager.execute(
+            coro_factory,
+            timeout_seconds=_CALL_TIMEOUT_SECONDS,
+            operation=f"gemini:{self._model}",
         )
 
     # ------------------------------------------------------------------

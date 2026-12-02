@@ -1,8 +1,9 @@
 import { apiClient } from "@/core/api/apiClient";
 
 export interface LandmarkAnalysisResult {
-  landmark_name: string;
+  landmark_name: string | null;
   confidence: number;
+  uncertain?: boolean;
   category: string;
   historical_background: string;
   architectural_highlights: string[];
@@ -28,10 +29,15 @@ export const exploreApi = {
     return data;
   },
 
-  async askQuestion(landmarkName: string, question: string): Promise<LandmarkQAResponse> {
+  async askQuestion(
+    landmarkName: string,
+    question: string,
+    imageB64?: string
+  ): Promise<LandmarkQAResponse> {
     const { data } = await apiClient.post<LandmarkQAResponse>("/explore/qa", {
       landmark_name: landmarkName,
       question,
+      image_b64: imageB64 ?? null,
     });
     return data;
   },

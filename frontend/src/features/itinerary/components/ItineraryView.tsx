@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Bookmark,
   BookmarkCheck,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 
 import { useSetTripSaved } from "@/features/itinerary/hooks/useTrips";
+import { toTrip, type TripDto } from "@/features/itinerary/data/tripApi";
 import type { Trip } from "@/features/itinerary/domain/types";
 import { useEnrichedPlaces } from "@/features/places/hooks/usePlaceEnrichment";
 import { ActivityCard } from "@/features/itinerary/components/ActivityCard";
@@ -24,9 +25,15 @@ import { useAlternatives, useRemoveActivity, useMoveActivity, useReplaceActivity
 import type { Activity, ActivityAlternative, ModifyItineraryResponse } from "@/features/itinerary/domain/types";
 
 
-export function ItineraryView({ trip }: { trip: Trip }) {
+export function ItineraryView({ trip: initialTrip }: { trip: Trip }) {
+  const [trip, setTrip] = useState<Trip>(initialTrip);
+  useEffect(() => {
+    setTrip(initialTrip);
+  }, [initialTrip]);
+
   const setSaved = useSetTripSaved();
   const [activeDayIndex, setActiveDayIndex] = useState(0);
+  const [actionBanner, setActionBanner] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   // Per-activity feedback — tied to this trip's ID.
   // Passes feedback state and submitFeedback down to each ActivityCard.
@@ -56,15 +63,39 @@ export function ItineraryView({ trip }: { trip: Trip }) {
     );
   };
 
+  const applyUpdatedTrip = (res: ModifyItineraryResponse) => {
+    if (res.updated_trip) {
+      setTrip(toTrip(res.updated_trip as unknown as TripDto));
+    }
+  };
+
   const handleRemove = (activityId: string, dayNumber: number) => {
-    removeMutation.mutate({ activityId, dayNumber });
+    removeMutation.mutate(
+      { activityId, dayNumber },
+      {
+        onSuccess: (res) => {
+          applyUpdatedTrip(res);
+          setActionBanner({ type: "success", text: res.message });
+        },
+        onError: (err) => setActionBanner({ type: "error", text: err.message }),
+      }
+    );
   };
 
   const handleMove = (activityId: string, fromDay: number, toDay: number, newTime: string) => {
-    moveMutation.mutate({
-      activityId,
-      payload: { activity_id: activityId, from_day: fromDay, to_day: toDay, new_time: newTime }
-    });
+    moveMutation.mutate(
+      {
+        activityId,
+        payload: { activity_id: activityId, from_day: fromDay, to_day: toDay, new_time: newTime },
+      },
+      {
+        onSuccess: (res) => {
+          applyUpdatedTrip(res);
+          setActionBanner({ type: res.conflict ? "error" : "success", text: res.conflict || res.message });
+        },
+        onError: (err) => setActionBanner({ type: "error", text: err.message }),
+      }
+    );
   };
 
   const handleReplace = (alt: ActivityAlternative) => {
@@ -77,22 +108,26 @@ export function ItineraryView({ trip }: { trip: Trip }) {
           day_number: alternativesActivity.dayNumber,
           place_id: alt.place_id,
           alternative_title: alt.title,
-        }
+        },
       },
       {
-        onSuccess: () => {
+        onSuccess: (res) => {
+          applyUpdatedTrip(res);
           setAlternativesActivity(null);
           setAlternatives([]);
-        }
+          setActionBanner({ type: res.conflict ? "error" : "success", text: res.conflict || res.message });
+        },
+        onError: (err) => setActionBanner({ type: "error", text: err.message }),
       }
     );
   };
 
   const handleModification = (res: ModifyItineraryResponse) => {
+    applyUpdatedTrip(res);
     if (res.conflict) {
-      alert(`Conflict: ${res.conflict}`);
+      setActionBanner({ type: "error", text: `Conflict: ${res.conflict}` });
     } else {
-      alert(`Success: ${res.message}`);
+      setActionBanner({ type: res.success ? "success" : "error", text: res.message });
     }
   };
 
@@ -166,6 +201,27 @@ export function ItineraryView({ trip }: { trip: Trip }) {
           {trip.isSaved ? "Saved" : "Save trip"}
         </Button>
       </div>
+
+      {/* Action feedback banner */}
+      {actionBanner && (
+        <div
+          role="status"
+          className={`flex items-center justify-between rounded-xl px-4 py-2.5 text-sm ${
+            actionBanner.type === "error"
+              ? "bg-red-50 text-red-700 border border-red-200 dark:bg-red-950/30 dark:text-red-300 dark:border-red-900"
+              : "bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900"
+          }`}
+        >
+          <span>{actionBanner.text}</span>
+          <button
+            type="button"
+            onClick={() => setActionBanner(null)}
+            className="ml-4 text-xs underline opacity-80 hover:opacity-100"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* SCIF Intelligence Panel */}
       <ScifIntelligencePanel cognitiveTrace={trip.cognitiveTrace} />

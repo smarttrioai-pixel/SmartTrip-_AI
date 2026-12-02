@@ -128,19 +128,25 @@ _SEARCH_FIELD_MASK = (
     "places.id,places.displayName,places.formattedAddress,"
     "places.location,places.rating,places.userRatingCount,"
     "places.types,places.regularOpeningHours,places.currentOpeningHours,"
-    "places.businessStatus,places.priceLevel,places.nationalPhoneNumber"
+    "places.businessStatus,places.priceLevel,places.nationalPhoneNumber,"
+    "places.googleMapsUri,places.websiteUri"
 )
 
 # Field mask for place details
 _DETAILS_FIELD_MASK = (
     "id,displayName,formattedAddress,location,rating,userRatingCount,"
     "types,regularOpeningHours,currentOpeningHours,businessStatus,"
-    "priceLevel,websiteUri,nationalPhoneNumber"
+    "priceLevel,websiteUri,googleMapsUri,nationalPhoneNumber"
 )
 
 _RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 _MAX_RETRIES = 2
 _BASE_BACKOFF_SECONDS = 1.0
+_CACHE_TTL_SECONDS = 600.0  # 10 min bounded in-memory cache (respects Places TOS)
+
+
+class _GoogleAuthError(Exception):
+    """Raised internally when Google Places returns 401/403 so caller disables Google calls."""
 
 
 async def _post_with_retry(
@@ -149,7 +155,9 @@ async def _post_with_retry(
     body: dict[str, Any],
     timeout: float,
 ) -> dict[str, Any] | None:
-    """POST with exponential backoff. Returns parsed JSON or None."""
+    """POST with exponential backoff. Returns parsed JSON or None.
+    401/403 raise _GoogleAuthError immediately — no retry.
+    """
     for attempt in range(_MAX_RETRIES + 1):
         try:
             start = time.perf_counter()
@@ -160,6 +168,17 @@ async def _post_with_retry(
             if resp.status_code == 200:
                 return resp.json()
 
+            # Auth failures — abort immediately, no retry.
+            if resp.status_code in (401, 403):
+                logger.error(
+                    "provider=google operation=search status=%s "
+                    "reason=auth_failure — verify GOOGLE_PLACES_API_KEY in Render env vars "
+                    "and confirm 'Places API (New)' is enabled in Google Cloud Console "
+                    "(not the legacy Places API). Key restrictions must allow this server IP.",
+                    resp.status_code,
+                )
+                raise _GoogleAuthError(f"HTTP {resp.status_code}")
+
             if resp.status_code in _RETRY_STATUS_CODES and attempt < _MAX_RETRIES:
                 wait = _BASE_BACKOFF_SECONDS * (2 ** attempt)
                 logger.warning(
@@ -169,20 +188,14 @@ async def _post_with_retry(
                 await asyncio.sleep(wait)
                 continue
 
-            if resp.status_code in (401, 403):
-                logger.error(
-                    "provider=google operation=search status=%s "
-                    "reason=auth_failure — check GOOGLE_PLACES_API_KEY and "
-                    "confirm 'Places API (New)' is enabled in Google Cloud Console.",
-                    resp.status_code,
-                )
-            else:
-                logger.warning(
-                    "GooglePlaces non-retryable HTTP %s url=%s latency_ms=%d",
-                    resp.status_code, url, latency_ms,
-                )
+            logger.warning(
+                "GooglePlaces non-retryable HTTP %s url=%s latency_ms=%d",
+                resp.status_code, url, latency_ms,
+            )
             return None
 
+        except _GoogleAuthError:
+            raise
         except httpx.TimeoutException:
             logger.warning("GooglePlaces timeout url=%s attempt=%d", url, attempt)
         except Exception as exc:
@@ -272,6 +285,8 @@ def _normalize_candidate(place: dict[str, Any], *, source_lat: float, source_lon
         business_status=_parse_business_status(place),
         distance_m=distance_m,
         source="google",
+        website=place.get("websiteUri"),
+        google_maps_url=place.get("googleMapsUri"),
     )
 
 
@@ -288,15 +303,104 @@ class GooglePlacesProvider(PlaceProvider):
     If unset, all methods return [] or None gracefully.
     """
 
+    _auth_failed: bool = False
+
     def __init__(self) -> None:
         self._settings = get_settings()
-        # Per-instance caches (cleared between requests via DI per-request lifecycle)
         self._search_cache: dict[str, list[PlaceCandidate]] = {}
         self._detail_cache: dict[str, PlaceDetails | None] = {}
+        self._geocode_cache: dict[str, GeoPoint | None] = {}
+        self._cache_expiry: dict[str, float] = {}
+        self._inflight_locks: dict[str, asyncio.Lock] = {}
+        self._locks_guard = asyncio.Lock()
+        # Set to True after first 401/403 — stops all further Google API calls
+        self._auth_failed: bool = False
+        self._rate_limited_until: float = 0.0
+        self._stats: dict[str, Any] = {
+            "calls_made": 0,
+            "cache_hits": 0,
+            "results_returned": 0,
+            "errors": 0,
+            "total_latency_ms": 0,
+            "queries": [],
+        }
+
+    def _ensure_runtime_attrs(self) -> None:
+        """Safety net for tests instantiating via __new__()."""
+        if not hasattr(self, "_cache_expiry"):
+            self._cache_expiry = {}
+        if not hasattr(self, "_inflight_locks"):
+            self._inflight_locks = {}
+        if not hasattr(self, "_locks_guard"):
+            self._locks_guard = asyncio.Lock()
+        if not hasattr(self, "_rate_limited_until"):
+            self._rate_limited_until = 0.0
+        if not hasattr(self, "_stats"):
+            self._stats = {
+                "calls_made": 0,
+                "cache_hits": 0,
+                "results_returned": 0,
+                "errors": 0,
+                "total_latency_ms": 0,
+                "queries": [],
+            }
+
+    def get_usage_stats(self) -> dict[str, Any]:
+        self._ensure_runtime_attrs()
+        return {
+            **self._stats,
+            "queries": list(self._stats["queries"][-20:]),
+            "auth_failed": self._auth_failed,
+        }
+
+    def reset_usage_stats(self) -> None:
+        self._stats = {
+            "calls_made": 0,
+            "cache_hits": 0,
+            "results_returned": 0,
+            "errors": 0,
+            "total_latency_ms": 0,
+            "queries": [],
+        }
+
+    async def _get_lock(self, key: str) -> asyncio.Lock:
+        self._ensure_runtime_attrs()
+        async with self._locks_guard:
+            lock = self._inflight_locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._inflight_locks[key] = lock
+            return lock
+
+    def _get_search_cached(self, key: str) -> list[PlaceCandidate] | None:
+        self._ensure_runtime_attrs()
+        if key not in self._search_cache:
+            return None
+        expiry = self._cache_expiry.get(key)
+        if expiry is not None and time.monotonic() > expiry:
+            self._search_cache.pop(key, None)
+            self._cache_expiry.pop(key, None)
+            return None
+        self._stats["cache_hits"] += 1
+        return self._search_cache[key]
+
+    def _set_search_cached(self, key: str, value: list[PlaceCandidate]) -> None:
+        self._ensure_runtime_attrs()
+        self._search_cache[key] = value
+        self._cache_expiry[key] = time.monotonic() + _CACHE_TTL_SECONDS
 
     @property
     def _api_key(self) -> str | None:
-        return self._settings.GOOGLE_PLACES_API_KEY
+        raw = self._settings.GOOGLE_PLACES_API_KEY
+        if not raw:
+            return None
+        stripped = raw.strip()
+        return stripped or None
+
+    @property
+    def is_available(self) -> bool:
+        """True when a key is configured and has not failed with 401/403."""
+        return bool(self._api_key) and not self._auth_failed
 
     @property
     def _base_url(self) -> str:
@@ -307,6 +411,13 @@ class GooglePlacesProvider(PlaceProvider):
         return float(self._settings.GOOGLE_PLACES_TIMEOUT_SECONDS)
 
     def _check_key(self, operation: str) -> bool:
+        self._ensure_runtime_attrs()
+        if self._auth_failed:
+            logger.debug(
+                "provider=google operation=%s skipped (auth_failed flag set)",
+                operation,
+            )
+            return False
         if not self._api_key:
             logger.warning(
                 "provider=google operation=%s status=skipped "
@@ -340,36 +451,57 @@ class GooglePlacesProvider(PlaceProvider):
         """
         Search for tourist attractions near (lat, lon).
 
-        Uses searchNearby with ATTRACTION_INCLUDED_TYPES filter.
-        Falls back to searchText if searchNearby returns 0 results.
+        Uses searchNearby with ATTRACTION_INCLUDED_TYPES filter (deduplicated
+        across the same lat/lon/radius), and falls back to searchText when
+        searchNearby returns 0 results.
         """
         if not self._check_key("search_attractions"):
             return []
 
-        cache_key = f"attr:{round(lat, 3)},{round(lon, 3)},{query[:40]},{radius_m}"
-        if cache_key in self._search_cache:
-            return self._search_cache[cache_key]
+        nearby_key = f"nearby:{round(lat, 3)},{round(lon, 3)},{radius_m}"
+        cached_nearby = self._get_search_cached(nearby_key)
+        if cached_nearby is not None and (cached_nearby or not query):
+            return cached_nearby
 
-        results = await self._nearby_search(
-            lat=lat, lon=lon,
-            included_types=ATTRACTION_INCLUDED_TYPES,
-            radius_m=radius_m,
-            limit=limit,
-            operation_label="search_attractions_nearby",
-        )
+        lock = await self._get_lock(nearby_key)
+        async with lock:
+            cached_nearby = self._get_search_cached(nearby_key)
+            if cached_nearby is not None and cached_nearby:
+                return cached_nearby
 
-        # Fallback: text search when nearby returns nothing
-        if not results and query:
-            results = await self._text_search(
-                query=f"{query} in {self._settings.GOOGLE_PLACES_BASE_URL}",
+            results = await self._nearby_search(
                 lat=lat, lon=lon,
+                included_types=ATTRACTION_INCLUDED_TYPES,
                 radius_m=radius_m,
                 limit=limit,
-                operation_label="search_attractions_text_fallback",
+                operation_label="search_attractions_nearby",
             )
+            if results:
+                self._set_search_cached(nearby_key, results)
+                return results
 
-        self._search_cache[cache_key] = results
-        return results
+        # Fallback: text search when nearby returns nothing
+        if query:
+            text_key = f"attr_text:{round(lat, 3)},{round(lon, 3)},{query.strip().lower()[:60]},{radius_m}"
+            cached_text = self._get_search_cached(text_key)
+            if cached_text is not None:
+                return cached_text
+            text_lock = await self._get_lock(text_key)
+            async with text_lock:
+                cached_text = self._get_search_cached(text_key)
+                if cached_text is not None:
+                    return cached_text
+                results = await self._text_search(
+                    query=f"{query}",
+                    lat=lat, lon=lon,
+                    radius_m=radius_m,
+                    limit=limit,
+                    operation_label="search_attractions_text_fallback",
+                )
+                self._set_search_cached(text_key, results)
+                return results
+
+        return []
 
     async def _nearby_search(
         self,
@@ -381,6 +513,7 @@ class GooglePlacesProvider(PlaceProvider):
         limit: int,
         operation_label: str,
     ) -> list[PlaceCandidate]:
+        self._ensure_runtime_attrs()
         url = f"{self._base_url}/places:searchNearby"
         body: dict[str, Any] = {
             "includedTypes": included_types,
@@ -394,12 +527,21 @@ class GooglePlacesProvider(PlaceProvider):
             "rankPreference": "POPULARITY",
         }
         start = time.perf_counter()
-        data = await _post_with_retry(
-            url, self._headers(_SEARCH_FIELD_MASK), body, self._timeout
-        )
+        self._stats["calls_made"] += 1
+        self._stats["queries"].append(operation_label)
+        try:
+            data = await _post_with_retry(
+                url, self._headers(_SEARCH_FIELD_MASK), body, self._timeout
+            )
+        except _GoogleAuthError:
+            self._auth_failed = True
+            self._stats["errors"] += 1
+            return []
         latency_ms = round((time.perf_counter() - start) * 1000)
+        self._stats["total_latency_ms"] += latency_ms
 
         if data is None:
+            self._stats["errors"] += 1
             logger.warning(
                 "provider=google operation=%s lat=%.4f lon=%.4f results=0 latency_ms=%d",
                 operation_label, lat, lon, latency_ms,
@@ -412,6 +554,7 @@ class GooglePlacesProvider(PlaceProvider):
             if c:
                 candidates.append(c)
 
+        self._stats["results_returned"] += len(candidates)
         logger.info(
             "provider=google operation=%s lat=%.4f lon=%.4f "
             "results=%d latency_ms=%d",
@@ -434,40 +577,44 @@ class GooglePlacesProvider(PlaceProvider):
         limit: int = 20,
     ) -> list[PlaceCandidate]:
         """
-        Search for restaurants using text search.
-
-        food_query is sent directly to Google (e.g. "Andhra meals Guntur"),
-        filtered to restaurant types only.
+        Search for restaurants using text search (with TTL cache + singleflight dedup).
         """
         if not self._check_key("search_restaurants"):
             return []
 
-        cache_key = f"rest:{round(lat, 3)},{round(lon, 3)},{food_query[:40]}"
-        if cache_key in self._search_cache:
-            return self._search_cache[cache_key]
+        cache_key = f"rest:{round(lat, 3)},{round(lon, 3)},{food_query.strip().lower()[:60]}"
+        cached = self._get_search_cached(cache_key)
+        if cached is not None:
+            return cached
 
-        results = await self._text_search(
-            query=food_query,
-            lat=lat, lon=lon,
-            radius_m=radius_m,
-            limit=limit,
-            included_types=RESTAURANT_INCLUDED_TYPES,
-            operation_label="search_restaurants",
-        )
+        lock = await self._get_lock(cache_key)
+        async with lock:
+            cached = self._get_search_cached(cache_key)
+            if cached is not None:
+                return cached
 
-        # Broader fallback if food_query is too specific
-        if not results:
             results = await self._text_search(
-                query=f"restaurant near me",
+                query=food_query,
                 lat=lat, lon=lon,
                 radius_m=radius_m,
                 limit=limit,
                 included_types=RESTAURANT_INCLUDED_TYPES,
-                operation_label="search_restaurants_broad_fallback",
+                operation_label="search_restaurants",
             )
 
-        self._search_cache[cache_key] = results
-        return results
+            # Broader fallback if food_query is too specific (only if auth didn't fail)
+            if not results and not self._auth_failed:
+                results = await self._text_search(
+                    query="restaurant",
+                    lat=lat, lon=lon,
+                    radius_m=radius_m,
+                    limit=limit,
+                    included_types=RESTAURANT_INCLUDED_TYPES,
+                    operation_label="search_restaurants_broad_fallback",
+                )
+
+            self._set_search_cached(cache_key, results)
+            return results
 
     async def _text_search(
         self,
@@ -484,23 +631,34 @@ class GooglePlacesProvider(PlaceProvider):
         body: dict[str, Any] = {
             "textQuery": query,
             "maxResultCount": min(limit, 20),
-            "locationBias": {
+        }
+        if lat != 0.0 or lon != 0.0:
+            body["locationBias"] = {
                 "circle": {
                     "center": {"latitude": lat, "longitude": lon},
                     "radius": float(min(radius_m, 50000)),
                 }
-            },
-        }
+            }
         if included_types:
             body["includedType"] = included_types[0]  # searchText supports single type
 
         start = time.perf_counter()
-        data = await _post_with_retry(
-            url, self._headers(_SEARCH_FIELD_MASK), body, self._timeout
-        )
+        self._ensure_runtime_attrs()
+        self._stats["calls_made"] += 1
+        self._stats["queries"].append(f"{operation_label}:{query[:40]}")
+        try:
+            data = await _post_with_retry(
+                url, self._headers(_SEARCH_FIELD_MASK), body, self._timeout
+            )
+        except _GoogleAuthError:
+            self._auth_failed = True
+            self._stats["errors"] += 1
+            return []
         latency_ms = round((time.perf_counter() - start) * 1000)
+        self._stats["total_latency_ms"] += latency_ms
 
         if data is None:
+            self._stats["errors"] += 1
             logger.warning(
                 "provider=google operation=%s query=%r results=0 latency_ms=%d",
                 operation_label, query[:60], latency_ms,
@@ -513,6 +671,7 @@ class GooglePlacesProvider(PlaceProvider):
             if c:
                 candidates.append(c)
 
+        self._stats["results_returned"] += len(candidates)
         logger.info(
             "provider=google operation=%s query=%r results=%d latency_ms=%d",
             operation_label, query[:60], len(candidates), latency_ms,
@@ -540,6 +699,16 @@ class GooglePlacesProvider(PlaceProvider):
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 resp = await client.get(url, headers=headers)
             latency_ms = round((time.perf_counter() - start) * 1000)
+
+            if resp.status_code in (401, 403):
+                self._auth_failed = True
+                logger.error(
+                    "provider=google operation=get_place_details place_id=%s status=%s "
+                    "reason=auth_failure — check GOOGLE_PLACES_API_KEY and Places API (New)",
+                    place_id, resp.status_code,
+                )
+                self._detail_cache[place_id] = None
+                return None
 
             if resp.status_code != 200:
                 logger.warning(
@@ -579,6 +748,7 @@ class GooglePlacesProvider(PlaceProvider):
                 opening_hours=_parse_opening_hours(data),
                 business_status=_parse_business_status(data),
                 website=data.get("websiteUri"),
+                google_maps_url=data.get("googleMapsUri"),
                 phone=data.get("nationalPhoneNumber"),
                 source="google",
             )
@@ -606,6 +776,11 @@ class GooglePlacesProvider(PlaceProvider):
         Forward-geocode using Google Places searchText.
         Returns GeoPoint or None — never returns fabricated coordinates.
         """
+        if not hasattr(self, "_geocode_cache"):
+            self._geocode_cache = {}
+        cache_key = query.strip().lower()
+        if cache_key in self._geocode_cache:
+            return self._geocode_cache[cache_key]
         if not self._check_key("geocode"):
             return None
 
@@ -616,14 +791,17 @@ class GooglePlacesProvider(PlaceProvider):
             operation_label="geocode",
         )
         if not results:
+            self._geocode_cache[cache_key] = None
             return None
 
         r = results[0]
-        return GeoPoint(
+        point = GeoPoint(
             lat=r.lat,
             lon=r.lon,
             display_name=r.address or r.name,
         )
+        self._geocode_cache[cache_key] = point
+        return point
 
 
 # ---------------------------------------------------------------------------

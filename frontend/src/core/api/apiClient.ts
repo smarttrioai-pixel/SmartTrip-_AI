@@ -15,10 +15,10 @@ export interface ApiError {
 
 const BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000/api/v1";
 
-// LLM itinerary generation can take 20-60 seconds on Groq free tier.
-// Do NOT use 15s here — that causes a premature timeout which then triggers
-// a retry, resulting in duplicate Groq requests and rate-limit 429 errors.
-const REQUEST_TIMEOUT_MS = 90_000; // 90 seconds
+// LLM itinerary generation + place verification can take 20-90 seconds
+// (especially on Render cold starts). Keep timeout generous and do NOT retry
+// non-idempotent POST /trips/generate requests automatically.
+const REQUEST_TIMEOUT_MS = 120_000; // 120 seconds
 
 export const apiClient: AxiosInstance = axios.create({
   baseURL: BASE_URL,

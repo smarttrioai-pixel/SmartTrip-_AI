@@ -342,17 +342,19 @@ async def test_weather_unavailable_no_fabrication():
         - is_suitable_outdoor == True  (conservative — don't block without data)
         - No CognitiveDecision made based on missing weather
     """
-    mock_weather = AsyncMock(spec=WeatherService)
-    mock_weather.get_forecast_for_date.return_value = {
+    travel_date = date.today() + timedelta(days=2)
+    unavail = {
         "status": "unavailable",
         "reason": "api_error",
         "source": "unavailable",
         "is_suitable_outdoor": True,
         "suitability_score": 0.5,
     }
+    mock_weather = AsyncMock(spec=WeatherService)
+    mock_weather.get_forecast_for_date.return_value = unavail
+    mock_weather.get_forecast_range.return_value = {travel_date: unavail}
 
     engine = LiveContextEngine(weather_service=mock_weather)
-    travel_date = date.today() + timedelta(days=2)
 
     live = await engine.build_live_context(
         destination="Kakinada",

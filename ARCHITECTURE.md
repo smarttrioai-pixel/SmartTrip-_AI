@@ -1,68 +1,56 @@
 # SmartTrip AI: System Architecture & Technical Specifications
 
-> **System Paradigm**: Memory-Augmented Multimodal Agent Graph (SCIF Framework + LangGraph 12-Agent System)
+> **System Paradigm**: SCIF (Smart Cognitive Intelligence Framework) + ReMAP (Reasoning-enhanced Multi-turn Agent with Personalized Adaptation Framework)
 
 ---
 
-## 🏛️ High-Level System Architecture
+## High-Level System Architecture
 
-SmartTrip AI decouples business domain intelligence into three clean tiers:
+SmartTrip AI decouples presentation, cognitive orchestration, external verification, and AI providers:
 
 ```
 +-----------------------------------------------------------------------+
 |                         Next.js 14 Frontend                           |
 |  Dashboard | Planner | MapLibre Nav | AR Explore | Diary | Analytics  |
 +-----------------------------------------------------------------------+
-                                   | HTTP / REST API & Streaming
+                                   | HTTP / REST API
 +-----------------------------------------------------------------------+
 |                           FastAPI Router                              |
-|   /profile  /trips  /chat  /memory  /navigation  /explore  /diary ...  |
+|  /profile  /trips  /chat  /memory  /navigation  /explore  /diary ...  |
 +-----------------------------------------------------------------------+
                                    |
 +-----------------------------------------------------------------------+
-|                     LangGraph Multi-Agent System                      |
-| (Planner, Nav, Budget, Hotel, Restaurant, Safety, Weather, Vision...) |
+|                    SCIF + ReMAP Cognitive Layer                       |
+| SCIFOrchestrator (Nav, Memory, Weather, Budget, Safety Agents)        |
+| ReMAPEngine | ContextEngine | Recommendation | Explain | Adapt | Risk |
 +-----------------------------------------------------------------------+
-                                   |
-+-----------------------------------------------------------------------+
-|                    SCIF 8-Engine Cognitive Layer                      |
-| UserProfile | Memory | Context | Planning | Rec | Explain | Adapt | Risk|
-+-----------------------------------------------------------------------+
-           |                                             |
-+----------------------+                       +-----------------------+
-|  FAISS Vector Store  |                       | External APIs & Data  |
-|  & Firestore Database|                       | Gemini, Weather, ORS, |
-|                      |                       | OpenTripMap, Wiki     |
-+----------------------+                       +-----------------------+
+          |                        |                        |
++-------------------+   +---------------------+   +---------------------+
+| GroqCloud (Text)  |   | Google Gemini       |   | External Grounding  |
+| - gpt-oss-120b    |   | (Vision ONLY)       |   | & Persistence       |
+| - gpt-oss-20b     |   | - gemini-2.5-flash  |   | - Firestore / HF    |
+| - qwen3.8-27b fb  |   |                     |   | - Google Places/Geo |
+|                   |   |                     |   | - Open-Meteo / OSRM |
++-------------------+   +---------------------+   +---------------------+
 ```
 
 ---
 
-## ⚙️ SCIF 8-Engine Cognitive Layer
+## Model Routing Architecture
 
-1. **UserProfileEngine**: Stores declared user preferences (budget, dietary, travel style) with in-memory caching.
-2. **MemoryEngine**: Computes similarity over long-term preference vectors using FAISS, updates behavioral feature weights, and executes inference promotion.
-3. **ContextEngine**: Evaluates live climate data (Open-Meteo), transport delays, crowd density, opening hours, festival bonuses, and emergency advisories to compute `Context Score` and `Context Confidence`.
-4. **PlanningEngine**: Drives the 12-agent graph execution and post-processes candidate activities through the recommendation matrix.
-5. **RecommendationEngine**: Runs the 12-stage scoring algorithm: User Profile → Memory → Budget → Distance → Interest → Weather → Crowd → Safety → Opening Hours → Context Score → Gemini Reasoning → Explainability → Final Recommendation.
-6. **ExplainabilityEngine**: Assembles transparent, traceable score rationales and supporting evidence.
-7. **AdaptiveLearningEngine**: Evaluates dynamic re-planning triggers (weather change, traffic delays, place closed) and handles online feedback loops.
-8. **RiskAssessmentEngine**: Audits travel safety, weather advisories, and emergency alerts to produce a composite risk score between 0.0 and 1.0.
+| Role | Provider | Model |
+| :--- | :--- | :--- |
+| **Itinerary Planning, Modification & Alternatives** | GroqCloud | `openai/gpt-oss-120b` |
+| **Travel Chatbot, Text Q&A & Diary Stories** | GroqCloud | `openai/gpt-oss-20b` |
+| **Fallback Reasoning Model (429 / 5xx transient)** | GroqCloud | `qwen/qwen3.8-27b` |
+| **Image Understanding (AR Explore, Landmark ID, Image Q&A, Diary Photos)** | Google Gemini | `gemini-2.5-flash` |
 
 ---
 
-## 🤖 LangGraph 12-Agent Architecture
+## SCIF + ReMAP Pipeline
 
-The 12 specialized autonomous agents share a unified state graph (`SmartTripState`):
-- `PlannerAgent`: Generates initial itinerary skeleton.
-- `NavigationAgent`: Computes MapLibre turn-by-turn routes and ETAs.
-- `BudgetAgent`: Optimizes category allocation.
-- `HotelAgent`: Matches accommodation options.
-- `RestaurantAgent`: Selects culinary dining options.
-- `SafetyAgent`: Audits safety and emergency alerts.
-- `WeatherAgent`: Evaluates outdoor climate suitability.
-- `VisionAgent`: Analyzes landmark photo inputs via Gemini Vision.
-- `TourGuideAgent`: Synthesizes audio story scripts.
-- `ExpenseAgent`: Tracks live trip expenditures.
-- `DiaryAgent`: Creates AI daily journals.
-- `AnalyticsAgent`: Computes recommendation metrics.
+1. **SCIFOrchestrator** runs `NavigationAgent`, `MemoryAgent`, `BudgetAgent`, `SafetyAgent`, and `WeatherAgent` concurrently to assemble `CognitivePlanningContext`.
+2. **ReMAPEngine** combines User Query + Retrieved Memories + Cognitive Context + Travel Constraints + Agent Outputs into personalized prompts and classifies multi-turn chat intents.
+3. **LLMService + GroqProvider** executes structured JSON outputs (`openai/gpt-oss-120b`) or multi-turn chat (`openai/gpt-oss-20b`) with exponential backoff + jitter and automatic fallback to `qwen/qwen3.8-27b` on transient/rate-limit errors.
+4. **PlaceEnrichmentService** grounds slots against **Google Places API (New)** with **Geoapify** fallback, followed by `LiveContextEngine` (SCIF Pass 2), `RecommendationEngine`, `ExplainabilityEngine`, and `RiskAssessmentEngine`.
+5. **GeminiVisionService** runs isolated multimodal image tasks with actual uploaded image bytes and explicit low-confidence uncertainty reporting.

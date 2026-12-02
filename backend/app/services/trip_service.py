@@ -9,6 +9,7 @@ DTO shaping - all planning/scoring/explaining logic lives in app/cognitive/.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from pydantic import ValidationError
@@ -40,7 +41,19 @@ class TripPlannerService:
             request.budget,
         )
 
-        plan = await self._planning.generate_plan(user_id, request)
+        try:
+            plan = await asyncio.wait_for(
+                self._planning.generate_plan(user_id, request),
+                timeout=85.0,
+            )
+        except asyncio.TimeoutError as exc:
+            logger.error(
+                "TRIP_GENERATE_TIMEOUT user_id=%s destination=%r timeout=85s",
+                user_id, request.destination,
+            )
+            raise RuntimeError(
+                "Itinerary generation exceeded the server deadline (85s). Please try again."
+            ) from exc
 
         logger.info(
             "TRIP_GENERATE_PLAN_OK destination=%r days=%d activities_total=%d",

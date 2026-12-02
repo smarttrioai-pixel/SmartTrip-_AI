@@ -30,6 +30,7 @@ import {
   ThumbsUp,
   ThumbsDown,
   Brain,
+  ExternalLink,
 } from "lucide-react";
 
 import type { Activity } from "@/features/itinerary/domain/types";
@@ -129,15 +130,18 @@ export function ActivityCard({
   const address = enr?.address ?? inline?.address ?? null;
   const openingHours = enr?.openingHours ?? inline?.openingHours ?? null;
   const rating = enr?.rating ?? activity.rating ?? inline?.rating ?? null;
-  const reviewsCount = enr?.reviewsCount ?? inline?.reviewsCount ?? null;
+  const reviewsCount = enr?.reviewsCount ?? activity.userRatingsTotal ?? inline?.reviewsCount ?? null;
   const category = enr?.category ?? activity.category ?? inline?.category ?? null;
   const lat = enr?.lat ?? inline?.lat ?? null;
   const lon = enr?.lon ?? inline?.lon ?? null;
   const wikipediaSummary = enr?.wikipediaSummary ?? null;
 
   const isVerified = activity.verified === true;
+  const isUnverified = activity.verified === false;
   const isRejected = activity.scifRejected === true;
   const provider = activity.placeProvider ?? enr?.source ?? inline?.source ?? null;
+  const googleMapsUrl = activity.googleMapsUrl ?? inline?.googleMapsUrl ?? null;
+  const websiteUrl = activity.website ?? inline?.website ?? null;
 
   const CategoryIcon = getCategoryIcon(category);
 
@@ -303,7 +307,7 @@ export function ActivityCard({
                 )}
               </span>
             )}
-            {!isVerified && enr !== undefined && (
+            {!isVerified && (isUnverified || enr !== undefined) && (
               <span className="flex items-center gap-1 text-amber-500 dark:text-amber-400">
                 <AlertTriangle className="h-3 w-3" />
                 Unverified
@@ -355,6 +359,28 @@ export function ActivityCard({
               <Banknote className="h-3 w-3 shrink-0" />
               AI est. {activity.estimatedCost.toLocaleString()} {currency}
             </span>
+            {googleMapsUrl && (
+              <a
+                href={googleMapsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1 font-medium text-brand-600 hover:underline dark:text-brand-400"
+              >
+                <ExternalLink className="h-3 w-3 shrink-0" />
+                Google Maps
+              </a>
+            )}
+            {websiteUrl && (
+              <a
+                href={websiteUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1 text-ink-500 hover:underline dark:text-ink-400"
+              >
+                <ExternalLink className="h-3 w-3 shrink-0" />
+                Website
+              </a>
+            )}
           </div>
 
           {/* SCIF rejection banner */}

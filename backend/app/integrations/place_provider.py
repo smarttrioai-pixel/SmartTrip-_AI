@@ -60,6 +60,8 @@ class PlaceCandidate:
     source: str = "unknown"     # "google" | "geoapify"
     # Set by TouristRanker after search
     tourist_relevance: float = 0.5
+    website: str | None = None
+    google_maps_url: str | None = None
     # Extra provider-specific metadata
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -79,6 +81,7 @@ class PlaceDetails:
     opening_hours: str | None = None
     business_status: str | None = None
     website: str | None = None
+    google_maps_url: str | None = None
     phone: str | None = None
     source: str = "unknown"
     extra: dict[str, Any] = field(default_factory=dict)

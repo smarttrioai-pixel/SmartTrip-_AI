@@ -2,12 +2,13 @@
 Place Enrichment API for SmartTrip AI.
 
 Powers the rich place cards in the Itinerary and Saved Trips views —
-real place metadata matched from Geoapify, not fabricated by the LLM.
+real place metadata matched from Google Places API (New) primary with
+Geoapify Places API fallback, never fabricated by the LLM.
 Batched into one request per trip view load (up to 40 places) rather than
 one HTTP round-trip per card.
 
-Provider: Geoapify Places API
-Architecture: PlaceEnrichmentService → GeoapifyProvider → Geoapify Places API
+Provider: Google Places API (New) primary, Geoapify Places API fallback
+Architecture: PlaceEnrichmentService → GooglePlacesProvider / GeoapifyProvider
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ def _get_enrichment_service(
 @router.post(
     "/enrich",
     response_model=BatchEnrichResponse,
-    summary="Enrich itinerary places with real data from Geoapify",
+    summary="Enrich itinerary places with real data from Google Places / Geoapify",
 )
 async def enrich_places(
     request: BatchEnrichRequest,
