@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -97,7 +98,11 @@ from app.cognitive.live_context import (
 )
 from app.cognitive.live_context_engine import LiveContextEngine
 from app.cognitive.memory_engine import MemoryEngine
-from app.cognitive.place_consistency import PlaceConsistencyValidator, get_place_consistency_validator
+from app.cognitive.place_consistency import (
+    PlaceConsistencyValidator,
+    classify_place_category,
+    get_place_consistency_validator,
+)
 from app.cognitive.recommendation_engine import RecommendationEngine
 from app.cognitive.remap_engine import ReMAPEngine
 from app.cognitive.risk_assessment_engine import RiskAssessmentEngine
@@ -160,6 +165,151 @@ def _normalize_pre_enrichment(activity: dict, destination: str) -> None:
             "activity_normalize location_from_destination location=%r",
             activity["location"],
         )
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
+    )
+    return 6_371.0 * 2.0 * math.asin(math.sqrt(min(1.0, a)))
+
+
+def _format_minutes_12h(minutes: int) -> str:
+    minutes = max(0, min(minutes, 23 * 60 + 55))
+    h24, m = divmod(minutes, 60)
+    suffix = "AM" if h24 < 12 else "PM"
+    h12 = h24 % 12 or 12
+    return f"{h12:02d}:{m:02d} {suffix}"
+
+
+def _build_backfill_activity(cand: dict, destination: str, time_str: str) -> dict:
+    """Create a schema-complete verified attraction activity from pre-LLM candidate pool."""
+    name = str(cand.get("name") or "")
+    canon_cat = str(cand.get("category") or "sights")
+    if canon_cat == "meal":
+        canon_cat = "sights"
+    addr = cand.get("address") or destination
+    rating = cand.get("rating")
+    place_types = list(cand.get("types") or [])
+    rating_note = f" (rated {rating:.1f}/5 on Google Maps)" if isinstance(rating, (int, float)) else ""
+    provider = str(cand.get("source") or "google")
+    place_id = cand.get("place_id")
+
+    return {
+        "id": str(uuid.uuid4()),
+        "time": time_str,
+        "title": name,
+        "slot_intent": f"Visit {name}",
+        "place_query": f"{name} {destination}",
+        "description": f"Explore {name}, a verified {canon_cat} attraction in {destination}{rating_note}.",
+        "location": addr,
+        "category": canon_cat,
+        "estimated_cost": 0.0,
+        "preferred_duration_minutes": 90,
+        "reason": f"Top-rated {canon_cat} spot in {destination} added to balance the day's sightseeing.",
+        "verified": True,
+        "place_provider": provider,
+        "place_id": place_id,
+        "rating": rating,
+        "user_ratings_total": cand.get("user_ratings_total"),
+        "place_types": place_types,
+        "website": cand.get("website"),
+        "google_maps_url": cand.get("google_maps_url"),
+        "business_status": cand.get("business_status"),
+        "place_enrichment": {
+            "found": True,
+            "matched_place_name": name,
+            "place_id": place_id,
+            "source_id": place_id,
+            "source": provider,
+            "provider_used": provider,
+            "rating": rating,
+            "user_ratings_total": cand.get("user_ratings_total"),
+            "address": addr,
+            "lat": cand.get("lat"),
+            "lon": cand.get("lon"),
+            "opening_hours": cand.get("opening_hours"),
+            "place_types": place_types,
+            "category": canon_cat,
+            "website": cand.get("website"),
+            "google_maps_url": cand.get("google_maps_url"),
+            "business_status": cand.get("business_status"),
+            "verified": True,
+        },
+    }
+
+
+def _validate_and_space_day_schedule(days: list[dict], destination: str) -> list[dict]:
+    """
+    Validate geographical & temporal feasibility across all days:
+      1. Prevent duplicate verified attractions across days (keep first occurrence).
+      2. Compute inter-stop Haversine distance & estimated urban travel_time_minutes.
+      3. Log GEO_FEASIBILITY_WARNING on extreme intra-day jumps (> 40 km).
+      4. Ensure strictly ascending, non-overlapping activity times when possible.
+    """
+    seen_attraction_ids: set[str] = set()
+    for day in days:
+        deduped: list[dict] = []
+        for act in day.get("activities", []):
+            cat = str(act.get("category") or "").lower()
+            pid = act.get("place_id") or (act.get("place_enrichment") or {}).get("source_id")
+            if pid and cat != "meal":
+                if pid in seen_attraction_ids:
+                    logger.info("DEDUP_CROSS_DAY removed duplicate place_id=%s title=%r", pid, act.get("title"))
+                    continue
+                seen_attraction_ids.add(pid)
+            deduped.append(act)
+        day["activities"] = deduped
+
+    sort_activities_in_days(days)
+
+    for day in days:
+        acts = day.get("activities", [])
+        prev_lat: float | None = None
+        prev_lon: float | None = None
+        prev_end_min: int | None = None
+
+        for act in acts:
+            enr = act.get("place_enrichment") or {}
+            lat = enr.get("lat")
+            lon = enr.get("lon")
+            travel_min = 0
+
+            if (
+                prev_lat is not None
+                and prev_lon is not None
+                and isinstance(lat, (int, float))
+                and isinstance(lon, (int, float))
+            ):
+                dist_km = _haversine_km(float(prev_lat), float(prev_lon), float(lat), float(lon))
+                travel_min = max(5, min(90, round((dist_km / 25.0) * 60) + 5))
+                if act.get("travel_time_minutes") is None:
+                    act["travel_time_minutes"] = travel_min
+                if dist_km > 40.0:
+                    logger.warning(
+                        "GEO_FEASIBILITY_WARNING destination=%r title=%r dist_km=%.1f",
+                        destination, act.get("title"), dist_km,
+                    )
+
+            start_min = _time_key(str(act.get("time") or ""))
+            if start_min <= 24 * 60:
+                if prev_end_min is not None and start_min < prev_end_min + travel_min:
+                    shifted = min(22 * 60 + 30, prev_end_min + max(travel_min, 10))
+                    if shifted > start_min:
+                        act["time"] = _format_minutes_12h(shifted)
+                        start_min = shifted
+                dur = act.get("preferred_duration_minutes") or act.get("duration_minutes") or (
+                    45 if str(act.get("category") or "").lower() == "meal" else 75
+                )
+                prev_end_min = start_min + int(dur)
+
+            if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                prev_lat, prev_lon = float(lat), float(lon)
+
+    return sort_activities_in_days(days)
 
 
 @dataclass
@@ -414,15 +564,18 @@ class PlanningEngine:
             except Exception as exc:
                 logger.warning("Stage 6 geocode failed for %r: %s", request.destination, exc)
 
-        enrich_slots: list[tuple[dict, str, str, str, str | None, str | None, bool]] = []
-        for day in days:
+        enrich_slots: list[tuple[int, dict, str, str, str, str | None, str | None, bool]] = []
+        for day_idx, day in enumerate(days):
             for activity in day.get("activities", []):
                 category = str(activity.get("category") or "").lower()
                 meal_type = activity.get("meal_type")
                 food_query = activity.get("food_query")
-                is_meal = category == "meal" or bool(meal_type or food_query)
-                is_attraction = category in (
-                    "attraction", "culture", "nature", "museum", "shopping", "sights"
+                is_meal = (
+                    category in ("meal", "restaurant", "cafe", "breakfast", "lunch", "dinner")
+                    or bool(meal_type or food_query)
+                )
+                is_attraction = (not is_meal) and category in (
+                    "attraction", "culture", "nature", "museum", "shopping", "sights", "adventure"
                 )
                 if not (is_meal or is_attraction):
                     continue
@@ -440,6 +593,7 @@ class PlanningEngine:
                     activity["title"] = slot_intent
 
                 enrich_slots.append((
+                    day_idx,
                     activity,
                     "meal" if is_meal else category,
                     slot_intent,
@@ -454,7 +608,7 @@ class PlanningEngine:
             sem = asyncio.Semaphore(5)
 
             async def _fetch_slot(idx: int, slot_info):
-                activity, eff_cat, s_intent, p_query, m_type, f_query, _ = slot_info
+                _d_idx, activity, eff_cat, s_intent, p_query, m_type, f_query, _ = slot_info
                 async with sem:
                     try:
                         res = await asyncio.wait_for(
@@ -489,9 +643,28 @@ class PlanningEngine:
                     request.destination,
                 )
 
+        budget_tier = planning_ctx.budget_context.tier if planning_ctx.budget_context else None
+        disliked_cats = {
+            c.lower().strip() for c in (getattr(preferences, "disliked_categories", None) or []) if c
+        }
+        day_anchors: dict[int, tuple[float, float]] = {}
+        fallback_reasons_seen: list[str] = []
+
         for idx, slot_info in enumerate(enrich_slots):
-            activity, eff_cat, slot_intent, _p_query, meal_type, food_query, is_meal = slot_info
+            day_idx, activity, eff_cat, slot_intent, p_query, meal_type, food_query, is_meal = slot_info
             is_attraction = not is_meal
+            anchor_lat, anchor_lon = day_anchors.get(day_idx, (None, None))
+            slot_date = request.start_date + timedelta(days=day_idx)
+            weather_snap = live_context.weather_by_date.get(slot_date) if live_context else None
+            day_is_rainy = bool(
+                weather_snap is not None
+                and weather_snap.status == "available"
+                and (
+                    (weather_snap.rain_probability or 0.0) >= 0.50
+                    or not weather_snap.is_suitable_outdoor
+                )
+            )
+
             fetched = candidate_results[idx]
             enriched: dict | None = None
             if fetched is not None:
@@ -503,10 +676,16 @@ class PlanningEngine:
                     destination=request.destination,
                     slot_intent=slot_intent,
                     category=eff_cat,
+                    place_query=p_query,
                     meal_type=meal_type,
                     food_query=food_query,
                     used_place_ids=used_place_ids,
                     user_preferences=user_prefs,
+                    anchor_lat=anchor_lat,
+                    anchor_lon=anchor_lon,
+                    is_rainy=day_is_rainy,
+                    budget_tier=budget_tier,
+                    disliked_categories=disliked_cats,
                 )
 
             if enriched and enriched.get("matched_place_name"):
@@ -516,8 +695,16 @@ class PlanningEngine:
                         f"{label} at {enriched['matched_place_name']}" if label
                         else enriched["matched_place_name"]
                     )
+                    activity["category"] = "meal"
                 else:
                     activity["title"] = enriched["matched_place_name"]
+                    canon_cat = enriched.get("canonical_category") or classify_place_category(
+                        enriched.get("place_types"),
+                        fallback_category=eff_cat,
+                        is_meal=False,
+                        place_name=enriched["matched_place_name"],
+                    )
+                    activity["category"] = canon_cat
 
                 activity["location"] = enriched.get("address") or enriched["matched_place_name"]
                 activity["place_enrichment"] = enriched
@@ -537,6 +724,9 @@ class PlanningEngine:
                 activity["website"] = enriched.get("website")
                 activity["google_maps_url"] = enriched.get("google_maps_url")
                 activity["business_status"] = enriched.get("business_status")
+
+                if enriched.get("fallback_reason"):
+                    fallback_reasons_seen.append(str(enriched["fallback_reason"]))
 
                 if not activity.get("description") or activity.get("description") == activity.get("slot_intent"):
                     category_label = (
@@ -562,6 +752,9 @@ class PlanningEngine:
                 if source_id:
                     used_place_ids.add(source_id)
 
+                if not is_meal and enriched.get("lat") is not None and enriched.get("lon") is not None:
+                    day_anchors[day_idx] = (float(enriched["lat"]), float(enriched["lon"]))
+
                 if "google" in provider:
                     _provider_stats["google"] += 1
                 elif "geoapify" in provider:
@@ -575,6 +768,8 @@ class PlanningEngine:
             elif enriched is None:
                 activity["verified"] = False
                 activity["place_provider"] = "none"
+                if is_meal:
+                    activity["category"] = "meal"
                 if is_attraction:
                     activity["place_enrichment"] = {
                         "found": False,
@@ -587,6 +782,65 @@ class PlanningEngine:
                         "decision": "reject",
                         "reason": "PLACE_NOT_VERIFIED_no_tourist_candidate",
                     })
+
+        # Ensure full-day attraction density (3-5 verified attractions/day) when a rich
+        # pre-LLM verified pool (>= 3 operational places) has unused distinct attractions.
+        pre_pool = list(getattr(planning_ctx, "candidate_attractions", []) or [])
+        if len(pre_pool) >= 3:
+            backfill_windows = ["10:00 AM", "11:45 AM", "02:30 PM", "04:15 PM", "05:30 PM"]
+            for day_idx, day in enumerate(days):
+                acts = day.get("activities", [])
+                genuine_attractions = [
+                    a for a in acts
+                    if str(a.get("category") or "").lower() in (
+                        "sights", "culture", "nature", "shopping", "adventure", "attraction", "museum"
+                    )
+                    and a.get("verified") is True
+                ]
+                if len(genuine_attractions) >= 3:
+                    continue
+                used_times = {str(a.get("time") or "").strip() for a in acts}
+                available_times = [t for t in backfill_windows if t not in used_times]
+                anchor = day_anchors.get(day_idx)
+
+                while len(genuine_attractions) < 3 and available_times:
+                    # Pick closest unused operational attraction from pre_pool
+                    next_cand = None
+                    best_dist = float("inf")
+                    for cand in pre_pool:
+                        cid = cand.get("place_id")
+                        if not cid or cid in used_place_ids:
+                            continue
+                        if str(cand.get("category") or "").lower() == "meal":
+                            continue
+                        if cand.get("business_status") in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
+                            continue
+                        if anchor and cand.get("lat") is not None and cand.get("lon") is not None:
+                            d = _haversine_km(anchor[0], anchor[1], float(cand["lat"]), float(cand["lon"]))
+                            if d < best_dist:
+                                best_dist = d
+                                next_cand = cand
+                        elif next_cand is None:
+                            next_cand = cand
+                            break
+                    if next_cand is None:
+                        break
+
+                    slot_time = available_times.pop(0)
+                    new_act = _build_backfill_activity(next_cand, request.destination, slot_time)
+                    acts.append(new_act)
+                    genuine_attractions.append(new_act)
+                    used_place_ids.add(str(next_cand["place_id"]))
+                    if next_cand.get("lat") is not None and next_cand.get("lon") is not None:
+                        anchor = (float(next_cand["lat"]), float(next_cand["lon"]))
+                        day_anchors[day_idx] = anchor
+                    if "google" in str(next_cand.get("source") or ""):
+                        _provider_stats["google"] += 1
+                    elif "geoapify" in str(next_cand.get("source") or ""):
+                        _provider_stats["geoapify"] += 1
+                    _provider_stats["attractions_found"] += 1
+                    _provider_stats["verified"] += 1
+                day["activities"] = acts
 
         enrich_latency_ms = (time.monotonic() - t_enrich) * 1000
         planning_ctx.add_stage(PipelineStage(
@@ -623,9 +877,8 @@ class PlanningEngine:
                 request.destination, missing_fields_count,
             )
 
-        # Re-sort activities after enrichment: enrichment can inject/reorder
-        # activities, so we guarantee ascending chronological order here.
-        sort_activities_in_days(days)
+        # Re-sort activities and validate geographical/temporal feasibility (Stage 6c)
+        _validate_and_space_day_schedule(days, request.destination)
 
         # ----------------------------------------------------------------
         # Stage 7: Opening-Hours Validation (SCIF Pass 2 — post-enrichment)
@@ -759,6 +1012,11 @@ class PlanningEngine:
             len(getattr(planning_ctx, "candidate_attractions", []) or []),
             len(getattr(planning_ctx, "candidate_restaurants", []) or []),
         )
+        fallback_reason = (
+            fallback_reasons_seen[0]
+            if fallback_reasons_seen
+            else getattr(planning_ctx, "places_fallback_reason", "")
+        )
         _google_trace = {
             "place_provider": provider_used_label,
             "provider_used": provider_used_label,
@@ -773,6 +1031,7 @@ class PlanningEngine:
             "verified": _provider_stats["verified"],
             "rejected": _provider_stats["rejected"],
             "fallback_used": fallback_used,
+            "fallback_reason": fallback_reason,
             "errors": g_errors,
             "latency_ms": g_latency_ms,
             "candidate_stats": {

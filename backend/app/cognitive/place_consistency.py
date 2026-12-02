@@ -30,6 +30,131 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
+_FOOD_TYPES: frozenset[str] = frozenset({
+    "restaurant", "fast_food_restaurant", "cafe", "food_court", "bakery",
+    "meal_delivery", "meal_takeaway", "juice_bar", "ice_cream_shop",
+    "bar", "pub", "catering", "food",
+})
+
+_NON_ATTRACTION_COMMERCIAL_TYPES: frozenset[str] = frozenset({
+    "grocery_store", "supermarket", "convenience_store", "gas_station",
+    "atm", "bank", "pharmacy", "hair_salon", "beauty_salon", "spa", "gym",
+    "hardware_store", "car_dealer", "car_repair", "car_wash", "laundry",
+    "real_estate_agency", "insurance_agency", "accounting", "storage",
+    "lodging", "hotel",
+})
+
+_SHOPPING_TYPES: frozenset[str] = frozenset({
+    "shopping_mall", "department_store", "market", "marketplace",
+    "bazaar", "shopping", "craft_market", "flea_market",
+})
+
+_CULTURE_TYPES: frozenset[str] = frozenset({
+    "museum", "art_gallery", "cultural_center", "performing_arts_theater",
+    "hindu_temple", "mosque", "church", "jain_temple", "buddhist_temple",
+    "place_of_worship", "historical_landmark", "monument", "fort",
+    "palace", "castle", "ruins", "heritage", "archaeological_site",
+    "memorial", "temple", "shrine",
+})
+
+_NATURE_TYPES: frozenset[str] = frozenset({
+    "national_park", "park", "botanical_garden", "garden",
+    "wildlife_refuge", "nature_preserve", "waterfall", "lake",
+    "forest", "natural", "nature", "hill_station",
+})
+
+_SIGHTS_TYPES: frozenset[str] = frozenset({
+    "beach", "viewpoint", "observation_deck", "lighthouse",
+    "tourist_attraction", "sights", "attraction", "scenic_spot",
+    "scenic_point", "pier", "waterfront",
+})
+
+_ADVENTURE_TYPES: frozenset[str] = frozenset({
+    "amusement_park", "water_park", "zoo", "aquarium",
+    "hiking_area", "adventure", "sports_complex", "stadium",
+    "campground", "marina",
+})
+
+_FOOD_NAME_TOKENS: frozenset[str] = frozenset({
+    "restaurant", "dhaba", "tiffins", "tiffin", "bhojanalaya",
+    "biryani", "kitchen", "bistro", "bakery", "cafe", "canteen",
+    "mess", "eatery", "pizzeria", "fast food", "ice cream",
+    "rasoi", "paratha", "chole", "sweets", "sweet house",
+})
+
+_ATTRACTION_OVERRIDE_NAME_TOKENS: frozenset[str] = frozenset({
+    "temple", "fort", "palace", "museum", "gallery", "beach",
+    "park", "garden", "lake", "falls", "waterfall", "viewpoint",
+    "point", "memorial", "monument", "stupa", "caves", "cave",
+    "sanctuary", "zoo", "aquarium", "lighthouse", "island",
+})
+
+
+def is_food_place(place_types: list[str] | None, place_name: str = "") -> bool:
+    """Return True if Google/Geoapify types or business name indicate an eatery."""
+    types_lower = {t.lower() for t in (place_types or []) if t}
+    if types_lower & _FOOD_TYPES:
+        # Only override if explicitly tagged as an unmistakable landmark/temple/park/museum
+        has_strong_sight = bool(
+            types_lower & (_CULTURE_TYPES | _NATURE_TYPES | {"beach", "viewpoint", "observation_deck", "zoo", "aquarium", "amusement_park"})
+        )
+        if not has_strong_sight:
+            return True
+
+    name_lower = (place_name or "").lower()
+    if name_lower:
+        has_food_word = any(tok in name_lower for tok in _FOOD_NAME_TOKENS)
+        has_sight_word = any(tok in name_lower for tok in _ATTRACTION_OVERRIDE_NAME_TOKENS)
+        if has_food_word and not has_sight_word:
+            return True
+    return False
+
+
+def classify_place_category(
+    place_types: list[str] | None,
+    fallback_category: str = "sights",
+    *,
+    is_meal: bool = False,
+    place_name: str = "",
+) -> str:
+    """
+    Map Google/Geoapify place types + slot context onto strict canonical categories:
+    meal | sights | culture | nature | shopping | adventure | transport | rest.
+    """
+    if is_meal or is_food_place(place_types, place_name=place_name):
+        return "meal"
+
+    types_lower = [t.lower() for t in (place_types or []) if t]
+    types_set = set(types_lower)
+
+    # Check more specific types first before generic "tourist_attraction"
+    if types_set & {"beach", "viewpoint", "observation_deck", "lighthouse"}:
+        return "sights"
+    if types_set & _CULTURE_TYPES:
+        return "culture"
+    if types_set & _NATURE_TYPES:
+        return "nature"
+    if types_set & _ADVENTURE_TYPES:
+        return "adventure"
+    if types_set & _SHOPPING_TYPES:
+        return "shopping"
+    if types_set & _SIGHTS_TYPES:
+        return "sights"
+
+    fb = (fallback_category or "sights").lower().strip()
+    if fb in ("museum", "temple", "heritage", "historic"):
+        return "culture"
+    if fb in ("park", "wildlife"):
+        return "nature"
+    if fb in ("attraction", "sightseeing", "landmark", "viewpoint", "beach"):
+        return "sights"
+    if fb in ("market", "mall", "bazaar"):
+        return "shopping"
+    if fb in ("meal", "sights", "culture", "nature", "shopping", "adventure", "transport", "rest"):
+        return fb
+    return "sights"
+
+
 # Type → expected topic keywords mapping
 # If a description contains keywords from the WRONG category for this type,
 # it is flagged as a mismatch.
@@ -253,42 +378,55 @@ class PlaceConsistencyValidator:
         place_types: list[str],
         slot_category: str,
         business_status: str | None = None,
+        place_name: str = "",
     ) -> bool:
         """
         Check if this place is appropriate for the slot category and operational.
 
-        A restaurant is not a valid attraction.
-        A temple is not a valid meal slot.
-        Closed businesses are rejected.
-
-        Returns True if the place type is appropriate for the slot.
+        Strict rules:
+        - Closed businesses are always rejected.
+        - Restaurants/cafes/eateries CANNOT appear in any sightseeing/culture/
+          nature/shopping/adventure slot, even if tagged 'point_of_interest' or 'sights'.
+        - Non-meal slots allow shopping malls/markets only when slot_category is shopping.
         """
         if not self.is_operational(business_status):
             return False
-        if not place_types:
-            return True  # can't verify → allow (conservative)
 
-        slot_lower = slot_category.lower()
+        slot_lower = (slot_category or "attraction").lower().strip()
 
         # Meal slots: only food-related types allowed
         if slot_lower == "meal":
-            food_types = {"restaurant", "cafe", "fast_food_restaurant", "food_court",
-                          "bakery", "meal_delivery", "meal_takeaway", "bar"}
-            return any(t in food_types for t in place_types)
+            if not place_types:
+                return True
+            types_lower = {t.lower() for t in place_types}
+            return bool(types_lower & _FOOD_TYPES) or is_food_place(place_types, place_name=place_name)
 
-        # Attraction slots: reject pure food/commercial types
-        if slot_lower in ("attraction", "culture", "nature", "museum", "sights"):
-            reject_types = {
-                "restaurant", "fast_food_restaurant", "cafe", "food_court",
-                "bakery", "meal_delivery", "meal_takeaway", "juice_bar",
-                "shopping_mall", "department_store", "grocery_store",
-                "supermarket", "convenience_store", "gas_station",
-                "atm", "bank", "pharmacy", "hair_salon", "spa", "gym",
-            }
-            # Reject only if ALL types are in the reject set
-            return not all(t in reject_types for t in place_types)
+        # Reject restaurants/food businesses from ALL non-meal attraction slots
+        if is_food_place(place_types, place_name=place_name):
+            return False
 
-        return True  # other slot types — allow
+        if not place_types:
+            return True  # name wasn't a food business and no types provided
+
+        types_lower = {t.lower() for t in place_types}
+
+        # Reject purely commercial non-tourist venues (banks, gas stations, gyms, etc.)
+        if all(t in _NON_ATTRACTION_COMMERCIAL_TYPES for t in types_lower):
+            return False
+        if (types_lower & _NON_ATTRACTION_COMMERCIAL_TYPES) and not (
+            types_lower & (_CULTURE_TYPES | _NATURE_TYPES | _SIGHTS_TYPES | _ADVENTURE_TYPES | _SHOPPING_TYPES)
+        ):
+            return False
+
+        # Shopping venues belong in shopping slots, not generic sightseeing/temple slots
+        if slot_lower == "shopping":
+            return bool(types_lower & (_SHOPPING_TYPES | _CULTURE_TYPES | _SIGHTS_TYPES))
+        if (types_lower & _SHOPPING_TYPES) and not (
+            types_lower & (_CULTURE_TYPES | _NATURE_TYPES | _SIGHTS_TYPES | _ADVENTURE_TYPES)
+        ):
+            return False
+
+        return True
 
 
 # ---------------------------------------------------------------------------

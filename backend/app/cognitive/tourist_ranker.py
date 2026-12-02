@@ -15,10 +15,12 @@ This is a SCIF cognitive scoring component.
 """
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import logging
 import math
 from typing import Any
 
+from app.cognitive.place_consistency import is_food_place, classify_place_category
 from app.integrations.google_places_provider import TOURIST_TYPES, COMMERCIAL_TYPES
 from app.integrations.place_provider import PlaceCandidate
 
@@ -138,21 +140,66 @@ def _distance_score(distance_m: float, radius_m: int) -> float:
     return max(0.0, 1.0 - (distance_m / radius_m))
 
 
-def _intent_match(types: list[str], slot_intent: str) -> float:
+_INDOOR_WEATHER_TYPES: frozenset[str] = frozenset({
+    "museum", "art_gallery", "cultural_center", "performing_arts_theater",
+    "aquarium", "hindu_temple", "mosque", "church", "shopping_mall", "movie_theater",
+})
+
+_OUTDOOR_WEATHER_TYPES: frozenset[str] = frozenset({
+    "beach", "national_park", "park", "botanical_garden", "garden",
+    "viewpoint", "observation_deck", "waterfall", "lake", "wildlife_refuge",
+    "amusement_park", "zoo",
+})
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
+    )
+    return 6_371_000.0 * 2.0 * math.asin(math.sqrt(min(1.0, a)))
+
+
+def _query_name_match(name: str, query: str) -> float:
+    """Compare candidate name against requested place_query / slot_intent."""
+    if not name or not query:
+        return 0.0
+    n_low = name.lower().strip()
+    q_low = query.lower().strip()
+    if n_low == q_low or n_low in q_low or q_low in n_low:
+        return 1.0
+    stop = {"in", "at", "the", "a", "an", "visit", "explore", "tour", "area", "nearby", "attraction", "attractions"}
+    q_tokens = {w for w in q_low.replace(",", " ").split() if len(w) > 2 and w not in stop}
+    n_tokens = {w for w in n_low.replace(",", " ").split() if len(w) > 2 and w not in stop}
+    if not q_tokens or not n_tokens:
+        return 0.0
+    overlap = len(q_tokens & n_tokens) / max(len(q_tokens), 1)
+    seq = SequenceMatcher(None, n_low, q_low).ratio()
+    return max(overlap, seq if seq > 0.55 else 0.0)
+
+
+def _intent_match(types: list[str], slot_intent: str, place_query: str = "", candidate_name: str = "") -> float:
     """
-    How well place types match the planning intent string.
-    e.g. slot_intent="temple visit" → hindu_temple → 1.0
+    How well place types and name match the planning intent / place query.
+    e.g. slot_intent="temple visit" -> hindu_temple -> 1.0
+         place_query="Kailasagiri Visakhapatnam" -> Kailasagiri -> 1.0
     """
-    intent_lower = slot_intent.lower()
+    type_score = 0.0
+    intent_lower = (slot_intent or "").lower()
     for keyword, mapped_types in _PREFERENCE_TYPE_MAP.items():
         if keyword in intent_lower:
             if any(mt in types for mt in mapped_types):
-                return 1.0
-    # Type name substring match
-    for t in types:
-        if any(word in t.lower() for word in intent_lower.split()):
-            return 0.7
-    return 0.0
+                type_score = 1.0
+                break
+    if type_score == 0.0:
+        for t in types:
+            if any(word in t.lower() for word in intent_lower.split()):
+                type_score = 0.7
+                break
+    name_score = _query_name_match(candidate_name, place_query or slot_intent)
+    return max(type_score, name_score)
 
 
 class TouristRanker:
@@ -169,53 +216,92 @@ class TouristRanker:
         candidates: list[PlaceCandidate],
         *,
         slot_intent: str = "",
+        place_query: str = "",
         user_preferences: list[str] | None = None,
         radius_m: int = 5000,
         used_place_ids: set[str] | None = None,
+        anchor_lat: float | None = None,
+        anchor_lon: float | None = None,
+        is_rainy: bool = False,
+        budget_tier: str | None = None,
+        disliked_places: set[str] | None = None,
+        disliked_categories: set[str] | None = None,
     ) -> list[PlaceCandidate]:
         """
         Score and rank candidates for an attraction slot.
 
-        Formula:
-            score = 0.30 * tourist_type_score
-                  + 0.25 * rating_score
-                  + 0.20 * preference_match
-                  + 0.15 * intent_match
-                  + 0.10 * distance_score
-                  - COMMERCIAL_PENALTY  (if purely commercial)
-                  - DUPLICATE_PENALTY   (if already used)
-
-        Sets candidate.tourist_relevance on each candidate.
-        Returns candidates sorted by score descending.
+        Considers tourist relevance, rating/reviews, SCIF preferences,
+        intent/name match, geographical distance from day anchor, operational
+        status, weather suitability, budget tier, and disliked history.
         """
         prefs = user_preferences or []
         used = used_place_ids or set()
+        disliked_names = {d.lower().strip() for d in (disliked_places or set()) if d}
+        disliked_cats = {d.lower().strip() for d in (disliked_categories or set()) if d}
+        is_shopping_slot = "shopping" in (slot_intent or "").lower() or "market" in (place_query or slot_intent or "").lower()
 
         scored = []
         for c in candidates:
+            # Closed venues or restaurants never qualify for attraction slots
+            if c.business_status in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
+                c.tourist_relevance = 0.0
+                scored.append(c)
+                continue
+            if is_food_place(c.types, place_name=c.name):
+                c.tourist_relevance = 0.0
+                scored.append(c)
+                continue
+
             tourist_type = _tourist_type_score(c.types)
+            # Recognize Geoapify 'sights' type cleanly when not commercial/food
+            if tourist_type == 0.0 and any(t.lower() in ("sights", "heritage", "cultural") for t in c.types):
+                tourist_type = 0.7
+            if is_shopping_slot and any(t.lower() in ("shopping_mall", "market", "marketplace") for t in c.types):
+                tourist_type = max(tourist_type, 0.75)
+
             rating = _rating_score(c.rating, c.user_ratings_total)
             pref = _preference_match(c.types, prefs)
-            intent = _intent_match(c.types, slot_intent)
-            dist = _distance_score(c.distance_m, radius_m)
+            intent = _intent_match(c.types, slot_intent, place_query=place_query, candidate_name=c.name)
+
+            effective_dist_m = c.distance_m
+            if anchor_lat is not None and anchor_lon is not None and c.lat and c.lon:
+                effective_dist_m = _haversine_m(anchor_lat, anchor_lon, c.lat, c.lon)
+            dist = _distance_score(effective_dist_m, radius_m)
 
             score = (
-                0.30 * tourist_type
-                + 0.25 * rating
-                + 0.20 * pref
-                + 0.15 * intent
-                + 0.10 * dist
+                0.28 * tourist_type
+                + 0.24 * rating
+                + 0.18 * pref
+                + 0.18 * intent
+                + 0.12 * dist
             )
 
-            if _is_commercial(c.types):
+            # Weather suitability adjustment
+            types_set = {t.lower() for t in c.types}
+            if is_rainy:
+                if types_set & _INDOOR_WEATHER_TYPES:
+                    score += 0.10
+                elif types_set & _OUTDOOR_WEATHER_TYPES:
+                    score -= 0.14
+
+            # Budget tier compatibility
+            if budget_tier == "budget" and c.price_level is not None and c.price_level >= 3:
+                score -= 0.08
+            elif budget_tier == "luxury" and c.rating is not None and c.rating >= 4.4:
+                score += 0.05
+
+            if not is_shopping_slot and _is_commercial(c.types):
                 score -= COMMERCIAL_PENALTY
                 logger.debug(
                     "tourist_ranker commercial_penalty place=%r types=%s score_before=%.2f",
                     c.name, c.types[:3], score + COMMERCIAL_PENALTY,
                 )
 
+            canonical_cat = classify_place_category(c.types, place_name=c.name)
             if c.place_id in used:
                 score -= DUPLICATE_PENALTY
+            if c.name.lower().strip() in disliked_names or canonical_cat in disliked_cats:
+                score -= 0.50
 
             c.tourist_relevance = max(0.0, score)
             scored.append(c)

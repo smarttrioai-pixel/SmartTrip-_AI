@@ -439,6 +439,19 @@ class GooglePlacesProvider(PlaceProvider):
     # Attraction Search
     # ------------------------------------------------------------------
 
+    def get_unavailable_reason(self) -> str:
+        """Return diagnostic reason if Google Places cannot serve requests."""
+        self._ensure_runtime_attrs()
+        if self._auth_failed:
+            return "google_auth_failed"
+        if not self._api_key:
+            return "google_api_key_missing"
+        if time.monotonic() < self._rate_limited_until:
+            return "google_rate_limited"
+        if self._stats.get("errors", 0) > 0:
+            return "google_request_error"
+        return "none"
+
     async def search_attractions(
         self,
         *,
@@ -447,18 +460,20 @@ class GooglePlacesProvider(PlaceProvider):
         query: str,
         radius_m: int = 5000,
         limit: int = 20,
+        included_types: list[str] | None = None,
     ) -> list[PlaceCandidate]:
         """
         Search for tourist attractions near (lat, lon).
 
-        Uses searchNearby with ATTRACTION_INCLUDED_TYPES filter (deduplicated
-        across the same lat/lon/radius), and falls back to searchText when
-        searchNearby returns 0 results.
+        Uses searchNearby with ATTRACTION_INCLUDED_TYPES (or custom included_types)
+        and falls back to searchText when searchNearby returns 0 results.
         """
         if not self._check_key("search_attractions"):
             return []
 
-        nearby_key = f"nearby:{round(lat, 3)},{round(lon, 3)},{radius_m}"
+        target_types = included_types or ATTRACTION_INCLUDED_TYPES
+        type_tag = f":{','.join(sorted(target_types[:4]))}" if included_types else ""
+        nearby_key = f"nearby:{round(lat, 3)},{round(lon, 3)},{radius_m}{type_tag}"
         cached_nearby = self._get_search_cached(nearby_key)
         if cached_nearby is not None and (cached_nearby or not query):
             return cached_nearby
@@ -471,7 +486,7 @@ class GooglePlacesProvider(PlaceProvider):
 
             results = await self._nearby_search(
                 lat=lat, lon=lon,
-                included_types=ATTRACTION_INCLUDED_TYPES,
+                included_types=target_types,
                 radius_m=radius_m,
                 limit=limit,
                 operation_label="search_attractions_nearby",
@@ -482,26 +497,133 @@ class GooglePlacesProvider(PlaceProvider):
 
         # Fallback: text search when nearby returns nothing
         if query:
-            text_key = f"attr_text:{round(lat, 3)},{round(lon, 3)},{query.strip().lower()[:60]},{radius_m}"
+            return await self.search_attractions_by_text(
+                lat=lat,
+                lon=lon,
+                query=query,
+                radius_m=radius_m,
+                limit=limit,
+            )
+
+        return []
+
+    async def search_attractions_by_text(
+        self,
+        *,
+        lat: float,
+        lon: float,
+        query: str,
+        radius_m: int = 15000,
+        limit: int = 20,
+    ) -> list[PlaceCandidate]:
+        """
+        Search attractions using Places API (New) searchText for specific place names
+        or categories (beaches, viewpoints, monuments, markets, local experiences).
+        """
+        if not query or not self._check_key("search_attractions_by_text"):
+            return []
+
+        text_key = f"attr_text:{round(lat, 3)},{round(lon, 3)},{radius_m},{query.strip().lower()[:60]}"
+        cached_text = self._get_search_cached(text_key)
+        if cached_text is not None:
+            return cached_text
+
+        lock = await self._get_lock(text_key)
+        async with lock:
             cached_text = self._get_search_cached(text_key)
             if cached_text is not None:
                 return cached_text
-            text_lock = await self._get_lock(text_key)
-            async with text_lock:
-                cached_text = self._get_search_cached(text_key)
-                if cached_text is not None:
-                    return cached_text
-                results = await self._text_search(
-                    query=f"{query}",
-                    lat=lat, lon=lon,
-                    radius_m=radius_m,
-                    limit=limit,
-                    operation_label="search_attractions_text_fallback",
-                )
-                self._set_search_cached(text_key, results)
-                return results
+            results = await self._text_search(
+                query=query,
+                lat=lat,
+                lon=lon,
+                radius_m=radius_m,
+                limit=limit,
+                operation_label="search_attractions_text",
+            )
+            self._set_search_cached(text_key, results)
+            return results
 
-        return []
+    async def search_multi_category_attractions(
+        self,
+        *,
+        lat: float,
+        lon: float,
+        destination: str,
+        interests: list[str] | None = None,
+        radius_m: int = 15000,
+    ) -> list[PlaceCandidate]:
+        """
+        Retrieve a diverse set of real attractions across multiple tourist
+        categories concurrently and deduplicate by place_id.
+        """
+        if not self._check_key("search_multi_category_attractions"):
+            return []
+
+        landmarks_culture_types = [
+            "tourist_attraction", "historical_landmark", "museum",
+            "cultural_center", "art_gallery",
+        ]
+        heritage_temple_types = [
+            "hindu_temple", "mosque", "church", "jain_temple",
+            "buddhist_temple", "place_of_worship", "performing_arts_theater",
+        ]
+        nature_park_types = [
+            "national_park", "park", "zoo", "aquarium", "amusement_park",
+        ]
+
+        tasks = [
+            self.search_attractions(
+                lat=lat, lon=lon,
+                query=f"tourist attractions landmarks museums in {destination}",
+                radius_m=radius_m, limit=20,
+                included_types=landmarks_culture_types,
+            ),
+            self.search_attractions(
+                lat=lat, lon=lon,
+                query=f"temples cultural heritage sites in {destination}",
+                radius_m=radius_m, limit=15,
+                included_types=heritage_temple_types,
+            ),
+            self.search_attractions(
+                lat=lat, lon=lon,
+                query=f"parks gardens nature wildlife in {destination}",
+                radius_m=max(radius_m, 18000), limit=15,
+                included_types=nature_park_types,
+            ),
+            self.search_attractions_by_text(
+                lat=lat, lon=lon,
+                query=f"beaches viewpoints scenic spots in {destination}",
+                radius_m=max(radius_m, 20000), limit=15,
+            ),
+            self.search_attractions_by_text(
+                lat=lat, lon=lon,
+                query=f"historical monuments forts palaces local markets in {destination}",
+                radius_m=radius_m, limit=15,
+            ),
+        ]
+        if interests:
+            tasks.append(
+                self.search_attractions_by_text(
+                    lat=lat, lon=lon,
+                    query=f"{', '.join(interests[:3])} attractions in {destination}",
+                    radius_m=radius_m, limit=15,
+                )
+            )
+
+        batches = await asyncio.gather(*tasks, return_exceptions=True)
+        merged: list[PlaceCandidate] = []
+        seen_ids: set[str] = set()
+        for batch in batches:
+            if isinstance(batch, Exception) or not isinstance(batch, list):
+                continue
+            for c in batch:
+                key = c.place_id or f"{c.name.lower().strip()}:{round(c.lat, 3)}:{round(c.lon, 3)}"
+                if key in seen_ids:
+                    continue
+                seen_ids.add(key)
+                merged.append(c)
+        return merged
 
     async def _nearby_search(
         self,

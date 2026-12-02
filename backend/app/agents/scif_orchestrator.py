@@ -369,6 +369,7 @@ class SCIFOrchestrator:
                         dest_lon=lon,
                         interests=list(dict.fromkeys(list(interests) + ctx.profile_interests)),
                         food_preference=ctx.food_preference,
+                        num_days=num_days,
                     ),
                     timeout=_AGENT_TIMEOUT,
                 )
@@ -382,11 +383,19 @@ class SCIFOrchestrator:
         )
 
         if places_res is not None:
-            def _serialize_cand(c) -> dict:
+            from app.cognitive.place_consistency import classify_place_category
+
+            def _serialize_cand(c, *, is_meal: bool = False) -> dict:
+                canon_cat = classify_place_category(
+                    c.types,
+                    fallback_category="meal" if is_meal else "sights",
+                    is_meal=is_meal,
+                    place_name=c.name,
+                )
                 return {
                     "place_id": c.place_id,
                     "name": c.name,
-                    "category": (c.types[0] if c.types else "place"),
+                    "category": canon_cat,
                     "types": c.types[:4],
                     "address": c.address,
                     "lat": c.lat,
@@ -400,11 +409,16 @@ class SCIFOrchestrator:
                     "source": c.source,
                 }
 
-            ctx.candidate_attractions = [_serialize_cand(c) for c in places_res.get("attractions", [])]
-            ctx.candidate_restaurants = [_serialize_cand(c) for c in places_res.get("restaurants", [])]
+            ctx.candidate_attractions = [
+                _serialize_cand(c, is_meal=False) for c in places_res.get("attractions", [])
+            ]
+            ctx.candidate_restaurants = [
+                _serialize_cand(c, is_meal=True) for c in places_res.get("restaurants", [])
+            ]
             ctx.places_api_called = bool(places_res.get("google_called", False))
             ctx.places_provider_used = str(places_res.get("provider_used", "none"))
             ctx.places_fallback_used = bool(places_res.get("fallback_used", False))
+            ctx.places_fallback_reason = str(places_res.get("fallback_reason", ""))
 
             total_places = len(ctx.candidate_attractions) + len(ctx.candidate_restaurants)
             places_status = "ok" if total_places > 0 else "unavailable"

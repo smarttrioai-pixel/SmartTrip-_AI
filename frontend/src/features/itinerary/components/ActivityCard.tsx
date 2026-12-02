@@ -131,7 +131,10 @@ export function ActivityCard({
   const openingHours = enr?.openingHours ?? inline?.openingHours ?? null;
   const rating = enr?.rating ?? activity.rating ?? inline?.rating ?? null;
   const reviewsCount = enr?.reviewsCount ?? activity.userRatingsTotal ?? inline?.reviewsCount ?? null;
-  const category = enr?.category ?? activity.category ?? inline?.category ?? null;
+  const category =
+    activity.category && activity.category !== "attraction" && activity.category !== "other"
+      ? activity.category
+      : (enr?.category ?? activity.category ?? inline?.category ?? null);
   const lat = enr?.lat ?? inline?.lat ?? null;
   const lon = enr?.lon ?? inline?.lon ?? null;
   const wikipediaSummary = enr?.wikipediaSummary ?? null;

@@ -388,6 +388,7 @@ class CognitivePlanningContext:
     places_api_called: bool = False
     places_provider_used: str = "none"
     places_fallback_used: bool = False
+    places_fallback_reason: str = ""
 
     # --- LLM execution & validation trace ---
     llm_model_used: str = ""
@@ -444,6 +445,7 @@ class CognitivePlanningContext:
                 "api_called": self.places_api_called,
                 "provider_used": self.places_provider_used,
                 "fallback_used": self.places_fallback_used,
+                "fallback_reason": self.places_fallback_reason,
                 "attractions_retrieved": len(self.candidate_attractions),
                 "restaurants_retrieved": len(self.candidate_restaurants),
             },

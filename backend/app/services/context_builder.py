@@ -50,14 +50,16 @@ ITINERARY_INTENT_JSON_SCHEMA: dict = {
                                 "category": {
                                     "type": "string",
                                     "enum": [
-                                        "attraction",
+                                        "sights",
                                         "culture",
                                         "nature",
-                                        "museum",
+                                        "shopping",
+                                        "adventure",
                                         "meal",
                                         "transport",
-                                        "shopping",
-                                        "sights",
+                                        "rest",
+                                        "attraction",
+                                        "museum",
                                         "other",
                                     ],
                                 },
@@ -188,36 +190,36 @@ class ContextBuilder:
             "CRITICAL RULES:\n"
             "1. Output what KIND of place you want (slot_intent) and an exact search "
             "   query (place_query). When VERIFIED CANDIDATE PLACES are provided in the "
-            "   context below, anchor each place_query/food_query on those real verified "
-            "   places and their opening hours/categories.\n"
-            "2. Do NOT invent addresses, coordinates, ratings, reviews, opening hours, "
-            "   or images.\n"
-            "3. For meals: specify the LOCAL FOOD TYPE and a food_query. "
-            "   Do not use generic names like 'Local Restaurant' or 'Central Plaza'.\n"
-            "4. Transport is a hard constraint. Only include an airport/flight "
+            "   context below, anchor each place_query/food_query on distinct real verified "
+            "   places from that list and respect their opening hours/categories.\n"
+            "2. ATTRACTION DENSITY: For every FULL DAY, schedule 6-8 total activities "
+            "   consisting of 3-5 GENUINE sightseeing/experience attractions (sights, culture, "
+            "   nature, shopping, adventure) PLUS 1 breakfast, 1 lunch, and 1 dinner (meal). "
+            "   For half-day requests, scale proportionally. NEVER count meals as attractions, "
+            "   NEVER split one attraction into multiple slots, and NEVER repeat the same "
+            "   place across days.\n"
+            "3. STRICT CATEGORY MAPPING: Breakfast/Lunch/Dinner/Restaurant -> category 'meal'; "
+            "   Beach/Viewpoint/Landmark -> 'sights'; Historical monument/Temple/Museum -> 'culture'; "
+            "   Park/Garden/Waterfall -> 'nature'; Market/Mall -> 'shopping'; "
+            "   Zoo/Aquarium/Trek/Adventure -> 'adventure'. NEVER classify a restaurant as 'sights'.\n"
+            "4. Do NOT invent addresses, coordinates, ratings, reviews, opening hours, or images.\n"
+            "5. Transport is a hard constraint. Only include an airport/flight "
             "   transfer when transport is 'flight'. Never assume arrivals by air.\n"
-            "5. LIVE CONDITIONS: When provided below, treat them as verified external "
-            "   facts. Respect rain constraints.\n"
-            "6. SCIF CONSTRAINTS: The constraints section below comes from real data "
-            "   (weather API, budget analysis, user profile). They are HARD RULES.\n\n"
-            "For attraction slots, plan these types where appropriate:\n"
-            "  - historical temples/shrines (place_type_hint: hindu_temple)\n"
-            "  - historical landmarks (place_type_hint: historical_landmark)\n"
-            "  - museums (place_type_hint: museum)\n"
-            "  - parks/nature (place_type_hint: national_park)\n"
-            "  - art/cultural centres (place_type_hint: cultural_center)\n\n"
-            "For meal slots, plan 3 meals per day (breakfast, lunch, dinner) with "
-            "cuisine intent specific to the DESTINATION — avoid generic names.\n\n"
-            "Use chronological times within each day.\n\n"
+            "6. LIVE CONDITIONS & SCIF CONSTRAINTS: Treat weather, opening hours, and SCIF "
+            "   constraints below as hard rules. Group nearby places together cleanly.\n\n"
+            "Daily scheduling flow: Breakfast (~08:30-09:00 AM) -> 2 morning attractions -> "
+            "Lunch (~01:00 PM) -> 1-2 afternoon attractions -> late-afternoon viewpoint/beach/market "
+            "(~04:30-05:30 PM) -> Dinner (~07:30-08:00 PM).\n\n"
+            "Use strictly ascending chronological times within each day with realistic travel gaps.\n\n"
             "Required JSON schema:\n"
             '{"days":[{"day_number":1,"title":"string","activities":['
             '{"time":"09:00 AM",'
-            '"slot_intent":"what kind of place/activity (e.g. ancient Hindu temple visit)",'
-            '"place_query":"Google search query for real places (e.g. ancient temples Guntur)",'
-            '"place_type_hint":"primary Google place type hint (e.g. hindu_temple)",'
-            '"category":"attraction|culture|nature|museum|meal|transport|other",'
+            '"slot_intent":"what kind of place/activity (e.g. visit Kailasagiri hilltop park)",'
+            '"place_query":"specific search query for real places (e.g. Kailasagiri Visakhapatnam)",'
+            '"place_type_hint":"primary Google place type hint (e.g. park | museum | hindu_temple | beach)",'
+            '"category":"sights|culture|nature|shopping|adventure|meal|transport|rest",'
             '"meal_type":"breakfast|lunch|dinner|null",'
-            '"food_query":"local food/cuisine search query for restaurants (e.g. Andhra tiffin breakfast Guntur)|null",'
+            '"food_query":"local food/cuisine search query for restaurants (e.g. Andhra tiffin breakfast)|null",'
             '"estimated_cost":0.0,'
             '"preferred_duration_minutes":90,'
             '"reason":"1 sentence why this fits the user"}]}],'
@@ -262,11 +264,12 @@ class ContextBuilder:
 
         lines.append(
             "\nPlanning constraints: create exactly the requested number of days; "
-            "keep activities concise; include breakfast, lunch and dinner where "
-            "the day schedule permits; prioritize local cuisine; meals must include "
-            "a useful food_query; do not invent an airport transfer unless air "
-            "travel is explicitly confirmed; and keep each day's activities in "
-            "chronological order."
+            "include 3-5 distinct sightseeing/cultural/nature/experience attractions AND "
+            "breakfast, lunch, and dinner on each full day (6-8 activities/day, scaled for half-days); "
+            "cluster nearby attractions together each day to avoid long cross-city backtracking; "
+            "never repeat an attraction across days; prioritize local cuisine with useful food_query; "
+            "do not invent an airport transfer unless air travel is explicitly confirmed; "
+            "and keep each day's activities in ascending chronological order."
         )
         return "\n".join(lines)
 
@@ -338,7 +341,8 @@ class ContextBuilder:
                 f"=== VERIFIED CANDIDATE PLACES (from {places_provider} \u2014 "
                 "prefer these real places for place_query / food_query) ==="
             )
-            for p in cand_attractions[:12]:
+            attr_show_limit = min(25, max(12, getattr(ctx, "num_days", 1) * 7))
+            for p in cand_attractions[:attr_show_limit]:
                 if not isinstance(p, dict):
                     continue
                 name = p.get("name") or ""
@@ -359,7 +363,8 @@ class ContextBuilder:
                 meta_str = f" [{'; '.join(meta_parts)}]" if meta_parts else ""
                 lines.append(f"  ATTRACTION: {name}{meta_str}")
 
-            for r in cand_restaurants[:8]:
+            rest_show_limit = min(12, max(8, getattr(ctx, "num_days", 1) * 4))
+            for r in cand_restaurants[:rest_show_limit]:
                 if not isinstance(r, dict):
                     continue
                 name = r.get("name") or ""

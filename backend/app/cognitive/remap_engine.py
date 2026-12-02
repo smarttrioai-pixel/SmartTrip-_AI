@@ -108,6 +108,15 @@ class ReMAPEngine:
             adaptation_notes.append(
                 f"Prioritize learned preferences: {', '.join(planning_context.memory_preferences[:5])}."
             )
+        if getattr(preferences, "disliked_categories", None):
+            adaptation_notes.append(
+                f"Strictly avoid disliked categories: {', '.join(preferences.disliked_categories[:5])}."
+            )
+        if getattr(planning_context, "candidate_attractions", None):
+            adaptation_notes.append(
+                f"Anchor each full day with 3-5 distinct verified attractions from the "
+                f"{len(planning_context.candidate_attractions)} pre-retrieved candidates, grouped by proximity."
+            )
         if planning_context.budget_context:
             adaptation_notes.append(
                 f"Align pace and venue tier with {planning_context.budget_context.tier} budget "

@@ -74,21 +74,65 @@ _WEEKDAY_ABBR = {v: k for k, v in _WEEKDAY_MAP.items()}
 # Opening-hours OSM format parser
 # -----------------------------------------------------------------------
 
+_GOOGLE_WEEKDAYS = [
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+]
+
+
+def _parse_google_weekday_hours(raw: str, check_date: date, check_hour: float) -> str | None:
+    """
+    Parse Google Places weekdayDescriptions strings like:
+        "Monday: 9:00 AM – 5:00 PM; Tuesday: Closed"
+        "Wednesday: Open 24 hours"
+    Returns "open", "closed", or None if not in Google format.
+    """
+    day_name = _GOOGLE_WEEKDAYS[check_date.weekday()]
+    if day_name not in raw.lower():
+        return None
+
+    normalized = raw.replace("\u202f", " ").replace("\u2009", " ").replace("\u2013", "-").replace("\u2014", "-")
+    for segment in normalized.split(";"):
+        seg_low = segment.strip().lower()
+        if not seg_low.startswith(day_name):
+            continue
+        after_colon = segment.split(":", 1)[1].strip() if ":" in segment else ""
+        low = after_colon.lower()
+        if not low:
+            return None
+        if "closed" in low:
+            return "closed"
+        if "open 24 hours" in low or "24 hours" in low:
+            return "open"
+        # Parse time pairs like "9:00 AM - 5:00 PM" (supports multiple intervals separated by comma)
+        matched_any = False
+        for part in after_colon.split(","):
+            m = re.search(
+                r"(\d{1,2}(?::\d{2})?\s*(?:AM|PM)?)\s*[-–to]+\s*(\d{1,2}(?::\d{2})?\s*(?:AM|PM)?)",
+                part.strip(),
+                re.IGNORECASE,
+            )
+            if not m:
+                continue
+            matched_any = True
+            open_h = _parse_hhmm(m.group(1))
+            close_h = _parse_hhmm(m.group(2))
+            if open_h is not None and close_h is not None:
+                if close_h <= open_h:  # spans past midnight
+                    if check_hour >= open_h or check_hour < close_h:
+                        return "open"
+                elif open_h <= check_hour < close_h:
+                    return "open"
+        if matched_any:
+            return "closed"
+    return None
+
+
 def _parse_osm_hours(raw: str, check_date: date, check_time_str: str) -> str:
     """
-    Parse an OSM-format opening_hours string and determine if the place is
-    open on check_date at check_time_str.
+    Parse OSM-format OR Google Places weekdayDescriptions opening_hours strings
+    and determine if the place is open on check_date at check_time_str.
 
     Returns: "open" | "closed" | "unknown"
-
-    Supports common formats:
-        "Mo-Fr 09:00-18:00"
-        "Mo-Sa 10:00-20:00; Su 12:00-18:00"
-        "24/7"
-        "Tu-Su 10:00-17:00"
-        "Mo,We,Fr 08:00-12:00"
-
-    Unsupported or unparseable formats → "unknown" (never "open" by default).
     """
     if not raw or not raw.strip():
         return "unknown"
@@ -102,7 +146,11 @@ def _parse_osm_hours(raw: str, check_date: date, check_time_str: str) -> str:
     if check_hour is None:
         return "unknown"
 
-    # Split on semicolons for multiple rule segments
+    google_res = _parse_google_weekday_hours(raw, check_date, check_hour)
+    if google_res is not None:
+        return google_res
+
+    # Split on semicolons for multiple OSM rule segments
     segments = [s.strip() for s in raw.split(";")]
     for segment in segments:
         try:
