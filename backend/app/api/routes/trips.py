@@ -82,6 +82,73 @@ async def list_trips(
     return await trip_service.list_trips(current_user.id, saved_only=saved_only)
 
 
+@router.get("/{trip_id}/diagnostics")
+async def get_trip_diagnostics(
+    trip_id: str,
+    current_user: CurrentUser,
+    trip_repo: Annotated[TripRepository, Depends(get_trip_repository)],
+) -> dict[str, Any]:
+    """Return structured verification, provider provenance, tourism tier, and route diagnostics for a trip."""
+    trip = await trip_repo.get_by_id(trip_id)
+    if trip is None or trip.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trip not found.")
+
+    from app.integrations.google_places_provider import get_google_places_provider
+
+    provider_counts: dict[str, int] = {}
+    badge_counts: dict[str, int] = {}
+    tourism_tiers: dict[str, int] = {}
+    verified_count = 0
+    location_only_count = 0
+    unverified_count = 0
+    total_activities = 0
+    photos_resolved = 0
+
+    for day in trip.days or []:
+        for act in day.get("activities", []) or []:
+            total_activities += 1
+            ver = act.get("verification") or {}
+            prov = ver.get("provider") or act.get("place_provider") or "unknown"
+            badge = ver.get("verification_badge") or (
+                "Google Places Verified" if act.get("verified") and prov == "google"
+                else "Location Match · Geoapify" if prov == "geoapify"
+                else "Unverified"
+            )
+            provider_counts[prov] = provider_counts.get(prov, 0) + 1
+            badge_counts[badge] = badge_counts.get(badge, 0) + 1
+            tier = act.get("tourism_tier") or (act.get("place_enrichment") or {}).get("tourism_tier")
+            if tier:
+                tourism_tiers[tier] = tourism_tiers.get(tier, 0) + 1
+
+            if ver.get("identity_verified") or (act.get("verified") and prov == "google"):
+                verified_count += 1
+            elif ver.get("location_verified") or prov == "geoapify":
+                location_only_count += 1
+            else:
+                unverified_count += 1
+
+            enr = act.get("place_enrichment") or {}
+            if enr.get("image_url"):
+                photos_resolved += 1
+
+    google = get_google_places_provider()
+    return {
+        "trip_id": trip.id,
+        "destination": trip.destination,
+        "total_days": len(trip.days or []),
+        "total_activities": total_activities,
+        "verified_candidates": verified_count,
+        "location_only_matches": location_only_count,
+        "unverified_activities": unverified_count,
+        "photos_resolved": photos_resolved,
+        "final_provider_distribution": provider_counts,
+        "verification_badge_distribution": badge_counts,
+        "tourism_relevance_distribution": tourism_tiers,
+        "google_provider_available": google.is_available,
+        "google_provider_unavailable_reason": google.get_unavailable_reason(),
+    }
+
+
 @router.get("/{trip_id}", response_model=TripResponse)
 async def get_trip(
     trip_id: str,
@@ -272,21 +339,52 @@ async def replace_activity(
         if google_provider and getattr(google_provider, "is_available", False) and payload.place_id:
             details = await google_provider.get_place_details(payload.place_id)
             if details:
+                from urllib.parse import quote
+                from app.cognitive.destination_intelligence import build_verification_info
+                from app.integrations.place_provider import PlaceCandidate
+
                 new_activity["title"] = details.name or payload.alternative_title
                 new_activity["location"] = details.address or trip.destination
                 new_activity["rating"] = details.rating
                 new_activity["user_ratings_total"] = details.user_ratings_total
+                new_activity["phone_number"] = details.phone
+                new_activity["price_range"] = getattr(details, "price_range", None)
+                photo_ref = getattr(details, "photo_reference", None)
+                photo_url = (
+                    f"/api/v1/places/photo?ref={quote(str(photo_ref), safe='')}&max_width=800"
+                    if photo_ref else None
+                )
+                v_cand = PlaceCandidate(
+                    place_id=details.place_id or payload.place_id,
+                    name=details.name or payload.alternative_title,
+                    lat=details.lat or 0.0,
+                    lon=details.lon or 0.0,
+                    address=details.address,
+                    rating=details.rating,
+                    user_ratings_total=details.user_ratings_total,
+                    types=details.types,
+                    source="google",
+                )
+                v_info = build_verification_info(v_cand)
+                new_activity["verification"] = v_info
+                new_activity["verified"] = bool(v_info["identity_verified"])
+                new_activity["photo_attributions"] = list(getattr(details, "photo_attributions", []) or [])
                 new_activity["place_enrichment"] = {
                     "found": True,
                     "matched_place_name": details.name,
                     "place_id": details.place_id,
+                    "image_url": photo_url,
+                    "photo_attributions": new_activity["photo_attributions"],
                     "address": details.address,
                     "lat": details.lat,
                     "lon": details.lon,
                     "rating": details.rating,
+                    "phone_number": details.phone,
+                    "price_range": new_activity["price_range"],
                     "opening_hours": details.opening_hours,
                     "source": "google",
                     "verified": True,
+                    "verification": v_info,
                 }
     except Exception:
         pass

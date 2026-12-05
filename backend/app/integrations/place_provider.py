@@ -62,6 +62,10 @@ class PlaceCandidate:
     tourist_relevance: float = 0.5
     website: str | None = None
     google_maps_url: str | None = None
+    phone: str | None = None
+    price_range: str | None = None
+    photo_reference: str | None = None
+    photo_attributions: list[str] = field(default_factory=list)
     # Extra provider-specific metadata
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -83,6 +87,9 @@ class PlaceDetails:
     website: str | None = None
     google_maps_url: str | None = None
     phone: str | None = None
+    price_range: str | None = None
+    photo_reference: str | None = None
+    photo_attributions: list[str] = field(default_factory=list)
     source: str = "unknown"
     extra: dict[str, Any] = field(default_factory=dict)
 

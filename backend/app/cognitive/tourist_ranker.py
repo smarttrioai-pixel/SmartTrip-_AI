@@ -21,6 +21,8 @@ import math
 from typing import Any
 
 from app.cognitive.destination_intelligence import (
+    TourismRelevanceEngine,
+    classify_meal_role,
     is_noise_place,
     is_snack_kiosk_for_main_meal,
 )
@@ -222,6 +224,9 @@ class TouristRanker:
     documented neutral values.
     """
 
+    def __init__(self, tourism_weights: dict[str, float] | None = None) -> None:
+        self.relevance_engine = TourismRelevanceEngine(tourism_weights)
+
     def score_candidates(
         self,
         candidates: list[PlaceCandidate],
@@ -237,6 +242,7 @@ class TouristRanker:
         budget_tier: str | None = None,
         disliked_places: set[str] | None = None,
         disliked_categories: set[str] | None = None,
+        wiki_titles_lower: set[str] | None = None,
     ) -> list[PlaceCandidate]:
         """
         Score and rank candidates for an attraction slot.
@@ -275,6 +281,22 @@ class TouristRanker:
             )
             if noise:
                 c.tourist_relevance = 0.0
+                c.extra["tourism_tier"] = "low_value_or_generic"
+                c.extra["tourism_score"] = 0.0
+                scored.append(c)
+                continue
+
+            tr = self.relevance_engine.score(
+                c,
+                wiki_titles_lower=wiki_titles_lower,
+                center_lat=anchor_lat,
+                center_lon=anchor_lon,
+            )
+            c.extra["tourism_tier"] = tr.tier
+            c.extra["tourism_score"] = tr.score
+            c.extra["tourism_reasons"] = tr.reasons
+            if tr.is_generic:
+                c.tourist_relevance = 0.0
                 scored.append(c)
                 continue
 
@@ -301,14 +323,24 @@ class TouristRanker:
             dist = _distance_score(effective_dist_m, dist_scale_m)
 
             score = (
-                0.30 * tourist_type
-                + 0.26 * rating
-                + 0.18 * pref
-                + 0.18 * intent
-                + 0.08 * dist
+                0.22 * tr.score
+                + 0.24 * tourist_type
+                + 0.22 * rating
+                + 0.14 * pref
+                + 0.12 * intent
+                + 0.06 * dist
             )
             if name_match_score >= 0.65:
-                score += 0.25
+                score += 0.22
+
+            if tr.tier == "iconic":
+                score += 0.22
+            elif tr.tier == "major":
+                score += 0.12
+            elif tr.tier == "local_recreation":
+                score -= 0.28
+            elif tr.tier == "low_value_or_generic":
+                score -= 0.35
 
             # Google primary authority bonus when non-commercial and rated
             is_comm_flag = not is_shopping_slot and _is_commercial(c.types)
@@ -419,10 +451,27 @@ class TouristRanker:
                 + 0.25 * mm
                 + 0.15 * dist
             )
+            meal_role = classify_meal_role(c.name, c.types, str(c.extra.get("primary_type") or ""))
+            c.extra["meal_role"] = meal_role
+            mt_low = (meal_type or "").lower()
+            if mt_low == "breakfast":
+                if meal_role == "breakfast_tiffin":
+                    score += 0.16
+                elif meal_role == "cafe_coffee":
+                    score += 0.08
+                elif meal_role == "dessert_beverage_kiosk":
+                    score -= 0.65
+            elif mt_low in ("lunch", "dinner"):
+                if meal_role == "lunch_dinner_restaurant":
+                    score += 0.12
+                elif meal_role == "cafe_coffee":
+                    score -= 0.18
+                elif meal_role in ("dessert_beverage_kiosk", "street_food"):
+                    score -= 0.65
             if c.source == "google" and c.rating is not None:
                 score += 0.08
             if is_snack_kiosk_for_main_meal(c.name, meal_type, food_query):
-                score -= 0.55
+                score -= 0.65
             if c.place_id in used:
                 score -= DUPLICATE_PENALTY
 

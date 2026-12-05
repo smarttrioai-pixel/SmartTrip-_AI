@@ -1,7 +1,10 @@
+import type { VerificationInfo } from "@/features/itinerary/domain/types";
+
 export interface PlaceEnrichment {
   found: boolean;
   matchedPlaceName: string | null;
   imageUrl: string | null;
+  photoAttributions?: string[] | null;
   rating: number | null;
   ratingScale: string | null;
   reviewsCount: number | null;
@@ -15,9 +18,15 @@ export interface PlaceEnrichment {
   lat: number | null;
   lon: number | null;
   wikipediaSummary: string | null;
-  /** Geoapify is the primary provider. Value: "geoapify" */
+  phoneNumber?: string | null;
+  priceRange?: string | null;
+  website?: string | null;
+  googleMapsUrl?: string | null;
+  verified?: boolean | null;
+  verification?: VerificationInfo | null;
+  /** Primary: "google"; secondary location fallback: "geoapify" */
   source: string | null;
-  /** Geoapify place_id for deduplication and debugging */
+  /** Provider place_id for deduplication and debugging */
   sourceId: string | null;
 }
 

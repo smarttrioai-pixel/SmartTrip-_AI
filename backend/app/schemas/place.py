@@ -1,5 +1,7 @@
 from pydantic import BaseModel, Field
 
+from app.schemas.trip import VerificationInfo
+
 
 class PlaceEnrichmentRequest(BaseModel):
     title: str
@@ -37,6 +39,13 @@ class PlaceEnrichmentResult(BaseModel):
     # Firestore saved-trip documents that pre-date this field.
     source: str | None = None
     source_id: str | None = None
+    phone_number: str | None = None
+    price_range: str | None = None
+    website: str | None = None
+    google_maps_url: str | None = None
+    photo_attributions: list[str] | None = None
+    verification: VerificationInfo | None = None
+    verified: bool | None = None
 
 
 class BatchEnrichResponse(BaseModel):

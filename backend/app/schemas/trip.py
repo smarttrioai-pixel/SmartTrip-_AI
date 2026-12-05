@@ -51,6 +51,19 @@ class ActivityAlternative(BaseModel):
     preference_match: float | None = None  # 0.0-1.0
 
 
+class VerificationInfo(BaseModel):
+    provider: str = "none"                  # "google" | "geoapify" | "wikipedia" | "none"
+    provider_place_id: str | None = None
+    location_verified: bool = False
+    identity_verified: bool = False
+    tourism_relevance_verified: bool = False
+    operational_status_verified: bool = False
+    verification_method: str = "unverified" # "google_places_new" | "geoapify_location_match" | "wikipedia_reference" | "unverified"
+    verification_confidence: float = 0.0
+    verification_badge: str = "Unverified"
+    last_verified_at: str | None = None
+
+
 class Activity(BaseModel):
     id: str | None = None               # uuid4, generated on creation
     time: str
@@ -76,6 +89,12 @@ class Activity(BaseModel):
     website: str | None = None
     google_maps_url: str | None = None
     business_status: str | None = None
+    phone_number: str | None = None
+    price_range: str | None = None
+    photo_attributions: list[str] | None = None
+    verification: VerificationInfo | None = None
+    tourism_tier: str | None = None
+    tourism_score: float | None = None
     # Slot intent from Qwen (before enrichment overwrites title)
     slot_intent: str | None = None
     # Description correction metadata

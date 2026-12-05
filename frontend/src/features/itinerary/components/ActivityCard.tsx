@@ -31,8 +31,10 @@ import {
   ThumbsDown,
   Brain,
   ExternalLink,
+  Phone,
 } from "lucide-react";
 
+import { resolveBackendAssetUrl } from "@/core/api/apiClient";
 import type { Activity } from "@/features/itinerary/domain/types";
 import type { PlaceEnrichment } from "@/features/places/domain/types";
 import type { FeedbackInput, FeedbackState } from "@/features/itinerary/hooks/useFeedback";
@@ -121,11 +123,17 @@ export function ActivityCard({
   const [showWhy, setShowWhy] = useState(false);
   const [showRejectMenu, setShowRejectMenu] = useState(false);
 
-  // Prefer external enrichment, fall back to inline enrichment baked into the trip response.
+  // Prefer inline enrichment when it already comes from Google Places (never downgrade to fallback)
   const inline = activity.placeEnrichment;
-  const enr = externalEnrichment;
+  const enr =
+    inline?.found && inline.source === "google" && externalEnrichment?.source !== "google"
+      ? undefined
+      : externalEnrichment;
 
-  const imageUrl = enr?.imageUrl ?? inline?.imageUrl ?? null;
+  const rawImageUrl = enr?.imageUrl ?? inline?.imageUrl ?? null;
+  const imageUrl = resolveBackendAssetUrl(rawImageUrl);
+  const photoAttributions =
+    enr?.photoAttributions ?? inline?.photoAttributions ?? activity.photoAttributions ?? null;
   const matchedName = enr?.matchedPlaceName ?? inline?.matchedPlaceName ?? null;
   const address = enr?.address ?? inline?.address ?? null;
   const openingHours = enr?.openingHours ?? inline?.openingHours ?? null;
@@ -139,12 +147,27 @@ export function ActivityCard({
   const lon = enr?.lon ?? inline?.lon ?? null;
   const wikipediaSummary = enr?.wikipediaSummary ?? null;
 
-  const isVerified = activity.verified === true;
-  const isUnverified = activity.verified === false;
   const isRejected = activity.scifRejected === true;
-  const provider = activity.placeProvider ?? enr?.source ?? inline?.source ?? null;
-  const googleMapsUrl = activity.googleMapsUrl ?? inline?.googleMapsUrl ?? null;
-  const websiteUrl = activity.website ?? inline?.website ?? null;
+  const provider =
+    enr?.source ?? activity.placeProvider ?? inline?.source ?? null;
+  const verification =
+    (enr?.verification ?? activity.verification ?? inline?.verification ?? null);
+  const verificationBadge = (() => {
+    const raw = verification?.verificationBadge;
+    if (raw === "Google Places Verified") return "Google Places Verified";
+    if (raw === "Location Match · Geoapify") return "Location Match · Geoapify";
+    if (raw === "Wikipedia/Knowledge Reference") return "Wikipedia/Knowledge Reference";
+    if (raw === "Partially Verified") return "Partially Verified";
+    if (raw === "Unverified") return "Unverified";
+    if (provider === "geoapify") return "Location Match · Geoapify";
+    if (activity.verified === true && provider === "google") return "Google Places Verified";
+    if (activity.verified === false || enr !== undefined || inline !== undefined) return "Unverified";
+    return null;
+  })();
+  const googleMapsUrl = enr?.googleMapsUrl ?? activity.googleMapsUrl ?? inline?.googleMapsUrl ?? null;
+  const websiteUrl = enr?.website ?? activity.website ?? inline?.website ?? null;
+  const phoneNumber = enr?.phoneNumber ?? activity.phoneNumber ?? inline?.phoneNumber ?? null;
+  const priceRange = enr?.priceRange ?? activity.priceRange ?? inline?.priceRange ?? null;
 
   const CategoryIcon = getCategoryIcon(category);
 
@@ -207,11 +230,22 @@ export function ActivityCard({
         <div className="relative h-36 w-full shrink-0 bg-ink-100 dark:bg-ink-800 sm:h-auto sm:w-36">
           {imageUrl ? (
             // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={imageUrl}
-              alt={matchedName ?? activity.title}
-              className="h-full w-full object-cover"
-            />
+            <>
+              <img
+                src={imageUrl}
+                alt={matchedName ?? activity.title}
+                title={photoAttributions?.length ? `Photo: ${photoAttributions.join(", ")}` : undefined}
+                className="h-full w-full object-cover"
+              />
+              {photoAttributions && photoAttributions.length > 0 && (
+                <span
+                  title={photoAttributions.join(", ")}
+                  className="absolute bottom-1 left-1 rounded bg-black/60 px-1.5 py-0.5 text-[9px] text-white backdrop-blur-xs max-w-[92%] truncate"
+                >
+                  © {photoAttributions[0]}
+                </span>
+              )}
+            </>
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-4 text-ink-300 dark:text-ink-600">
               {isEnrichmentLoading ? (
@@ -300,17 +334,32 @@ export function ActivityCard({
 
           {/* Metadata badges row */}
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-400 dark:text-ink-500">
-            {/* Verified badge */}
-            {isVerified && (
+            {/* Strict provenance verification badge — never shows "Verified (Geoapify)" */}
+            {verificationBadge === "Google Places Verified" && (
               <span className="flex items-center gap-1 font-medium text-green-600 dark:text-green-400">
                 <CheckCircle2 className="h-3 w-3" />
-                Verified
-                {provider && (
-                  <span className="font-normal opacity-70">({provider})</span>
-                )}
+                Google Places Verified
               </span>
             )}
-            {!isVerified && (isUnverified || enr !== undefined) && (
+            {verificationBadge === "Location Match · Geoapify" && (
+              <span className="flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
+                <MapPin className="h-3 w-3" />
+                Location Match · Geoapify
+              </span>
+            )}
+            {verificationBadge === "Wikipedia/Knowledge Reference" && (
+              <span className="flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400">
+                <Shield className="h-3 w-3" />
+                Wikipedia/Knowledge Reference
+              </span>
+            )}
+            {verificationBadge === "Partially Verified" && (
+              <span className="flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
+                <AlertTriangle className="h-3 w-3" />
+                Partially Verified
+              </span>
+            )}
+            {verificationBadge === "Unverified" && (
               <span className="flex items-center gap-1 text-amber-500 dark:text-amber-400">
                 <AlertTriangle className="h-3 w-3" />
                 Unverified
@@ -360,8 +409,21 @@ export function ActivityCard({
             )}
             <span className="flex items-center gap-1">
               <Banknote className="h-3 w-3 shrink-0" />
-              AI est. {activity.estimatedCost.toLocaleString()} {currency}
+              {priceRange
+                ? `Price level: ${priceRange}`
+                : activity.estimatedCost > 0
+                ? `AI est. ${activity.estimatedCost.toLocaleString()} ${currency}`
+                : "Price unavailable"}
             </span>
+            {phoneNumber && (
+              <a
+                href={`tel:${phoneNumber}`}
+                className="flex items-center gap-1 text-ink-500 hover:underline dark:text-ink-400"
+              >
+                <Phone className="h-3 w-3 shrink-0" />
+                {phoneNumber}
+              </a>
+            )}
             {googleMapsUrl && (
               <a
                 href={googleMapsUrl}

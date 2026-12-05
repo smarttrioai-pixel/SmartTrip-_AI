@@ -82,7 +82,7 @@ export function PlaceCard({
             {enrichment?.rating != null && (
               <span className="flex shrink-0 items-center gap-1 rounded-lg bg-amber-50 px-2 py-1 text-xs font-semibold text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">
                 <Star className="h-3 w-3 fill-current" /> {enrichment.rating}
-                {enrichment.ratingScale && <span className="font-normal opacity-70">/7</span>}
+                <span className="font-normal opacity-70">/{enrichment.ratingScale || "5"}</span>
               </span>
             )}
           </div>
@@ -110,7 +110,11 @@ export function PlaceCard({
               Hours: {enrichment?.openingHours ?? "not available"}
             </span>
             <span>
-              AI-estimated cost: ~{aiEstimatedCost.toLocaleString()} {currency}
+              {enrichment?.priceRange
+                ? `Price level: ${enrichment.priceRange}`
+                : aiEstimatedCost > 0
+                ? `AI-estimated cost: ~${aiEstimatedCost.toLocaleString()} ${currency}`
+                : "Price unavailable"}
             </span>
             {enrichment?.lat != null && enrichment?.lon != null && (
               <span className="font-mono">

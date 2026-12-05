@@ -367,6 +367,64 @@ class PlaceConsistencyValidator:
 
         return activity
 
+    def validate_and_fix_meal(
+        self,
+        activity: dict[str, Any],
+        *,
+        place_name: str,
+        place_types: list[str],
+        destination: str,
+        meal_type: str = "",
+        rating: float | None = None,
+        address: str | None = None,
+        price_range: str | None = None,
+        source: str = "google",
+    ) -> dict[str, Any]:
+        """
+        Ensure meal descriptions are strictly grounded in verified metadata.
+        Replaces fabricated cuisine claims (e.g. 'authentic coastal seafood' or
+        'wood-fired pizza') when neither the venue name nor place types substantiate them.
+        """
+        desc = str(activity.get("description") or "").strip()
+        desc_low = desc.lower()
+        name_low = (place_name or "").lower()
+        types_low = {t.lower() for t in (place_types or []) if t}
+
+        _SPECIALTY_CLAIMS = (
+            "seafood", "coastal", "biryani", "kebab", "tandoori", "wood-fired",
+            "italian", "sushi", "mughlai", "thai", "chinese", "vegan",
+            "fine dining", "rooftop", "michelin", "gourmet",
+        )
+        unsubstantiated = any(
+            kw in desc_low and kw not in name_low and not any(kw in t for t in types_low)
+            for kw in _SPECIALTY_CLAIMS
+        )
+
+        if not desc or unsubstantiated:
+            role_label = "Restaurant"
+            if "cafe" in types_low or "coffee_shop" in types_low or "cafe" in name_low:
+                role_label = "Cafe"
+            elif any(w in name_low for w in ("tiffin", "tiffins", "idli", "dosa", "mess")):
+                role_label = "Tiffin & Breakfast Spot"
+            elif meal_type:
+                role_label = f"{meal_type.title()} Dining Venue"
+
+            parts = [f"{meal_type.title() if meal_type else 'Dine'} at {place_name}, a verified {role_label.lower()} in {destination}."
+                     if source == "google"
+                     else f"{meal_type.title() if meal_type else 'Dine'} at {place_name} ({role_label}) in {destination}."]
+            if rating is not None:
+                parts.append(f"Rated {rating:.1f}/5.")
+            if price_range:
+                parts.append(f"Typical price level: {price_range}.")
+            if address:
+                parts.append(f"Located at {address}.")
+            if desc and unsubstantiated:
+                activity["description_original"] = desc
+                activity["description_corrected"] = True
+            activity["description"] = " ".join(parts)
+
+        return activity
+
     def is_operational(self, business_status: str | None) -> bool:
         """Return False if place is explicitly marked closed permanently/temporarily."""
         if not business_status:

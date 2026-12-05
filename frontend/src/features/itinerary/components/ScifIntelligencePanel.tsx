@@ -61,6 +61,8 @@ export function ScifIntelligencePanel({
   const memory = pipeline?.memory;
   const profile = pipeline?.profile;
   const weather = pipeline?.weather;
+  const placesInfo = pipeline?.places;
+  const placesDiag = placesInfo?.diagnostics;
 
   // Old-format decisions (pre-SCIF orchestrator)
   const decisions = cognitiveTrace.scif_decisions ?? [];
@@ -166,6 +168,38 @@ export function ScifIntelligencePanel({
                   />
                 )}
               </div>
+            </Section>
+          )}
+
+          {/* ── Place Verification & Provenance Diagnostics ── */}
+          {placesInfo && (
+            <Section icon={MapPin} title="Place Verification & Provider Diagnostics" color="green">
+              <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
+                <Stat
+                  label="Provider Used"
+                  value={placesInfo.provider_used ?? "—"}
+                />
+                <Stat
+                  label="Google Verified"
+                  value={String(placesDiag?.verified_candidates ?? 0)}
+                />
+                <Stat
+                  label="Geoapify Location Matches"
+                  value={String(placesDiag?.location_only_matches ?? 0)}
+                />
+                <Stat
+                  label="Clusters Planned"
+                  value={String(placesInfo.geo_clusters?.length ?? 0)}
+                />
+              </div>
+              {placesInfo.fallback_used && (
+                <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-900/20 dark:text-amber-300">
+                  Secondary location fallback (Geoapify) used
+                  {placesDiag?.google_api_failure_reason || placesInfo.fallback_reason
+                    ? `: ${placesDiag?.google_api_failure_reason || placesInfo.fallback_reason}`
+                    : " because Google Places results were unavailable or insufficient."}
+                </p>
+              )}
             </Section>
           )}
 

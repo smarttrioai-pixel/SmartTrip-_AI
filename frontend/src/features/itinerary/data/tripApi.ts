@@ -1,8 +1,9 @@
-import { apiClient } from "@/core/api/apiClient";
+import { apiClient, resolveBackendAssetUrl } from "@/core/api/apiClient";
 import type {
   GenerateItineraryPayload,
   Trip,
   PlaceEnrichmentInline,
+  VerificationInfo,
   ModifyItineraryRequest,
   ModifyItineraryResponse,
   AlternativesResponse,
@@ -24,10 +25,24 @@ interface ExplanationDto {
   unavailable_factors?: string[];
 }
 
+interface VerificationInfoDto {
+  provider: string;
+  provider_place_id?: string | null;
+  location_verified: boolean;
+  identity_verified: boolean;
+  tourism_relevance_verified: boolean;
+  operational_status_verified: boolean;
+  verification_method: string;
+  verification_confidence: number;
+  verification_badge: string;
+  last_verified_at?: string | null;
+}
+
 interface PlaceEnrichmentDto {
   found: boolean;
   matched_place_name?: string | null;
   image_url?: string | null;
+  photo_attributions?: string[] | null;
   rating?: number | null;
   rating_scale?: string | null;
   reviews_count?: number | null;
@@ -38,8 +53,14 @@ interface PlaceEnrichmentDto {
   category?: string | null;
   source?: string | null;
   source_id?: string | null;
+  phone_number?: string | null;
+  price_range?: string | null;
   website?: string | null;
   google_maps_url?: string | null;
+  verified?: boolean | null;
+  verification?: VerificationInfoDto | null;
+  tourism_tier?: string | null;
+  tourism_score?: number | null;
 }
 
 interface ActivityDto {
@@ -58,12 +79,18 @@ interface ActivityDto {
   scif_rejected?: boolean | null;
   scif_rejection_reason?: string | null;
   verified?: boolean | null;
+  verification?: VerificationInfoDto | null;
   place_provider?: string | null;
   place_id?: string | null;
   rating?: number | null;
   user_ratings_total?: number | null;
   slot_intent?: string | null;
   place_types?: string[] | null;
+  phone_number?: string | null;
+  price_range?: string | null;
+  photo_attributions?: string[] | null;
+  tourism_tier?: string | null;
+  tourism_score?: number | null;
   website?: string | null;
   google_maps_url?: string | null;
   business_status?: string | null;
@@ -91,11 +118,28 @@ export interface TripDto {
 
 // ─── Mapping helpers ─────────────────────────────────────────────────────────
 
+function toVerificationInfo(dto?: VerificationInfoDto | null): VerificationInfo | null {
+  if (!dto) return null;
+  return {
+    provider: dto.provider,
+    providerPlaceId: dto.provider_place_id ?? null,
+    locationVerified: Boolean(dto.location_verified),
+    identityVerified: Boolean(dto.identity_verified),
+    tourismRelevanceVerified: Boolean(dto.tourism_relevance_verified),
+    operationalStatusVerified: Boolean(dto.operational_status_verified),
+    verificationMethod: dto.verification_method,
+    verificationConfidence: Number(dto.verification_confidence ?? 0),
+    verificationBadge: dto.verification_badge,
+    lastVerifiedAt: dto.last_verified_at ?? null,
+  };
+}
+
 function toPlaceEnrichment(dto: PlaceEnrichmentDto): PlaceEnrichmentInline {
   return {
     found: dto.found,
     matchedPlaceName: dto.matched_place_name,
-    imageUrl: dto.image_url,
+    imageUrl: resolveBackendAssetUrl(dto.image_url),
+    photoAttributions: dto.photo_attributions ?? null,
     rating: dto.rating,
     ratingScale: dto.rating_scale,
     reviewsCount: dto.reviews_count,
@@ -106,8 +150,14 @@ function toPlaceEnrichment(dto: PlaceEnrichmentDto): PlaceEnrichmentInline {
     category: dto.category,
     source: dto.source,
     sourceId: dto.source_id,
+    phoneNumber: dto.phone_number ?? null,
+    priceRange: dto.price_range ?? null,
     website: dto.website,
     googleMapsUrl: dto.google_maps_url,
+    verified: dto.verified ?? null,
+    verification: toVerificationInfo(dto.verification),
+    tourismTier: dto.tourism_tier ?? null,
+    tourismScore: dto.tourism_score ?? null,
   };
 }
 
@@ -154,12 +204,18 @@ export function toTrip(dto: TripDto): Trip {
         scifRejected: a.scif_rejected,
         scifRejectionReason: a.scif_rejection_reason,
         verified: a.verified,
+        verification: toVerificationInfo(a.verification),
         placeProvider: a.place_provider,
         placeId: a.place_id,
         rating: a.rating,
         userRatingsTotal: a.user_ratings_total,
         slotIntent: a.slot_intent,
         placeTypes: a.place_types,
+        phoneNumber: a.phone_number ?? null,
+        priceRange: a.price_range ?? null,
+        photoAttributions: a.photo_attributions ?? null,
+        tourismTier: a.tourism_tier ?? null,
+        tourismScore: a.tourism_score ?? null,
         website: a.website,
         googleMapsUrl: a.google_maps_url,
         businessStatus: a.business_status,

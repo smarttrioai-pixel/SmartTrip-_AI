@@ -289,7 +289,11 @@ export function ItineraryView({ trip: initialTrip }: { trip: Trip }) {
           <div className="flex flex-col gap-3 p-4">
             {activeDay.activities.map((activity, i) => {
               const flatIdx = (dayActivityIndexMap[activeDayIndex] ?? 0) + i;
-              const externalEnrichment = enrichedPlaces?.[flatIdx];
+              const rawExternal = enrichedPlaces?.[flatIdx];
+              const hasGoogleInline =
+                activity.placeEnrichment?.found === true &&
+                activity.placeEnrichment?.source === "google";
+              const externalEnrichment = hasGoogleInline ? undefined : rawExternal;
               return (
                 <ActivityCard
                   key={`${activeDay.dayNumber}-${i}`}
@@ -315,7 +319,11 @@ export function ItineraryView({ trip: initialTrip }: { trip: Trip }) {
       {numDays === 1 && days[0] && (
         <div className="flex flex-col gap-3">
           {days[0].activities.map((activity, i) => {
-            const externalEnrichment = enrichedPlaces?.[i];
+            const rawExternal = enrichedPlaces?.[i];
+            const hasGoogleInline =
+              activity.placeEnrichment?.found === true &&
+              activity.placeEnrichment?.source === "google";
+            const externalEnrichment = hasGoogleInline ? undefined : rawExternal;
             return (
               <ActivityCard
                 key={i}

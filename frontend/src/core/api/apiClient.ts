@@ -15,6 +15,26 @@ export interface ApiError {
 
 const BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000/api/v1";
 
+/**
+ * Resolve backend asset/proxy URLs (such as `/api/v1/places/photo?ref=...`)
+ * against the configured API backend origin so `<img src=...>` hits the backend
+ * even when the Next.js frontend is hosted on a separate origin (e.g. Vercel).
+ */
+export function resolveBackendAssetUrl(url?: string | null): string | null {
+  if (!url) return null;
+  if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("data:")) {
+    return url;
+  }
+  if (url.startsWith("/")) {
+    try {
+      return `${new URL(BASE_URL).origin}${url}`;
+    } catch {
+      return url;
+    }
+  }
+  return url;
+}
+
 // LLM itinerary generation + place verification can take 20-90 seconds
 // (especially on Render cold starts). Keep timeout generous and do NOT retry
 // non-idempotent POST /trips/generate requests automatically.

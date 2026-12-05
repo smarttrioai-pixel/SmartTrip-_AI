@@ -98,7 +98,10 @@ from app.cognitive.live_context import (
 )
 from app.cognitive.live_context_engine import LiveContextEngine
 from app.cognitive.memory_engine import MemoryEngine
-from app.cognitive.destination_intelligence import are_near_duplicate_places
+from app.cognitive.destination_intelligence import (
+    are_near_duplicate_places,
+    build_verification_info,
+)
 from app.cognitive.place_consistency import (
     PlaceConsistencyValidator,
     classify_place_category,
@@ -188,7 +191,7 @@ def _format_minutes_12h(minutes: int) -> str:
 
 
 def _build_backfill_activity(cand: dict, destination: str, time_str: str) -> dict:
-    """Create a schema-complete verified attraction activity from pre-LLM candidate pool."""
+    """Create a schema-complete attraction activity from pre-LLM candidate pool."""
     name = str(cand.get("name") or "")
     canon_cat = str(cand.get("category") or "sights")
     if canon_cat == "meal":
@@ -196,9 +199,32 @@ def _build_backfill_activity(cand: dict, destination: str, time_str: str) -> dic
     addr = cand.get("address") or destination
     rating = cand.get("rating")
     place_types = list(cand.get("types") or [])
-    rating_note = f" (rated {rating:.1f}/5 on Google Maps)" if isinstance(rating, (int, float)) else ""
-    provider = str(cand.get("source") or "google")
+    provider = str(cand.get("source") or "unknown")
     place_id = cand.get("place_id")
+    rating_note = (
+        f" (rated {rating:.1f}/5 on Google Maps)"
+        if provider == "google" and isinstance(rating, (int, float))
+        else ""
+    )
+
+    c_obj = PlaceCandidate(
+        place_id=str(place_id or ""),
+        name=name,
+        lat=float(cand.get("lat") or 0.0),
+        lon=float(cand.get("lon") or 0.0),
+        address=addr,
+        rating=rating,
+        user_ratings_total=cand.get("user_ratings_total"),
+        types=place_types,
+        business_status=cand.get("business_status"),
+        source=provider,
+    )
+    ver_info = cand.get("verification") or build_verification_info(
+        c_obj,
+        tourism_relevance_verified=(cand.get("tourism_tier") != "low_value_or_generic"),
+    )
+    is_identity_verified = bool(ver_info.get("identity_verified"))
+    desc_prefix = "a verified" if is_identity_verified else "a location-matched"
 
     return {
         "id": str(uuid.uuid4()),
@@ -206,18 +232,24 @@ def _build_backfill_activity(cand: dict, destination: str, time_str: str) -> dic
         "title": name,
         "slot_intent": f"Visit {name}",
         "place_query": f"{name} {destination}",
-        "description": f"Explore {name}, a verified {canon_cat} attraction in {destination}{rating_note}.",
+        "description": f"Explore {name}, {desc_prefix} {canon_cat} attraction in {destination}{rating_note}.",
         "location": addr,
         "category": canon_cat,
         "estimated_cost": 0.0,
         "preferred_duration_minutes": 90,
         "reason": f"Top-rated {canon_cat} spot in {destination} added to balance the day's sightseeing.",
-        "verified": True,
+        "verified": is_identity_verified,
+        "verification": ver_info,
         "place_provider": provider,
         "place_id": place_id,
         "rating": rating,
         "user_ratings_total": cand.get("user_ratings_total"),
         "place_types": place_types,
+        "phone_number": cand.get("phone_number"),
+        "price_range": cand.get("price_range"),
+        "photo_attributions": list(cand.get("photo_attributions") or []),
+        "tourism_tier": cand.get("tourism_tier"),
+        "tourism_score": cand.get("tourism_score"),
         "website": cand.get("website"),
         "google_maps_url": cand.get("google_maps_url"),
         "business_status": cand.get("business_status"),
@@ -226,6 +258,8 @@ def _build_backfill_activity(cand: dict, destination: str, time_str: str) -> dic
             "matched_place_name": name,
             "place_id": place_id,
             "source_id": place_id,
+            "image_url": cand.get("image_url"),
+            "photo_attributions": list(cand.get("photo_attributions") or []),
             "source": provider,
             "provider_used": provider,
             "rating": rating,
@@ -236,10 +270,15 @@ def _build_backfill_activity(cand: dict, destination: str, time_str: str) -> dic
             "opening_hours": cand.get("opening_hours"),
             "place_types": place_types,
             "category": canon_cat,
+            "phone_number": cand.get("phone_number"),
+            "price_range": cand.get("price_range"),
+            "tourism_tier": cand.get("tourism_tier"),
+            "tourism_score": cand.get("tourism_score"),
             "website": cand.get("website"),
             "google_maps_url": cand.get("google_maps_url"),
             "business_status": cand.get("business_status"),
-            "verified": True,
+            "verified": is_identity_verified,
+            "verification": ver_info,
         },
     }
 
@@ -287,6 +326,64 @@ def _validate_and_space_day_schedule(days: list[dict], destination: str) -> list
 
     sort_activities_in_days(days)
 
+    # Optimize intra-day attraction route order between fixed meal anchors using nearest-neighbor chaining
+    for day in days:
+        acts = day.get("activities", [])
+        i = 0
+        prev_anchor: tuple[float, float] | None = None
+        while i < len(acts):
+            cat_i = str(acts[i].get("category") or "").lower()
+            enr_i = acts[i].get("place_enrichment") or {}
+            if cat_i in ("meal", "transport"):
+                if isinstance(enr_i.get("lat"), (int, float)) and isinstance(enr_i.get("lon"), (int, float)):
+                    prev_anchor = (float(enr_i["lat"]), float(enr_i["lon"]))
+                i += 1
+                continue
+            j = i
+            while j < len(acts) and str(acts[j].get("category") or "").lower() not in ("meal", "transport"):
+                j += 1
+            run = acts[i:j]
+            if len(run) >= 3:
+                geo_run = [
+                    a for a in run
+                    if isinstance((a.get("place_enrichment") or {}).get("lat"), (int, float))
+                    and isinstance((a.get("place_enrichment") or {}).get("lon"), (int, float))
+                ]
+                if len(geo_run) == len(run):
+                    slot_times = [a.get("time") for a in run]
+                    remaining = list(run)
+                    ordered: list[dict] = []
+                    cur_anchor = prev_anchor
+                    if cur_anchor is None:
+                        first = remaining.pop(0)
+                        ordered.append(first)
+                        f_enr = first.get("place_enrichment") or {}
+                        cur_anchor = (float(f_enr["lat"]), float(f_enr["lon"]))
+                    while remaining:
+                        nearest_idx = min(
+                            range(len(remaining)),
+                            key=lambda k: _haversine_km(
+                                cur_anchor[0],
+                                cur_anchor[1],
+                                float((remaining[k].get("place_enrichment") or {})["lat"]),
+                                float((remaining[k].get("place_enrichment") or {})["lon"]),
+                            ),
+                        )
+                        nxt = remaining.pop(nearest_idx)
+                        ordered.append(nxt)
+                        n_enr = nxt.get("place_enrichment") or {}
+                        cur_anchor = (float(n_enr["lat"]), float(n_enr["lon"]))
+                    for k, item in enumerate(ordered):
+                        if slot_times[k]:
+                            item["time"] = slot_times[k]
+                    acts[i:j] = ordered
+                    prev_anchor = cur_anchor
+            elif run:
+                last_enr = run[-1].get("place_enrichment") or {}
+                if isinstance(last_enr.get("lat"), (int, float)) and isinstance(last_enr.get("lon"), (int, float)):
+                    prev_anchor = (float(last_enr["lat"]), float(last_enr["lon"]))
+            i = j
+
     for day in days:
         acts = day.get("activities", [])
         prev_lat: float | None = None
@@ -309,6 +406,10 @@ def _validate_and_space_day_schedule(days: list[dict], destination: str) -> list
                 travel_min = max(5, min(90, round((dist_km / 25.0) * 60) + 5))
                 if act.get("travel_time_minutes") is None:
                     act["travel_time_minutes"] = travel_min
+                if act.get("travel_mode") is None:
+                    act["travel_mode"] = "walk" if dist_km <= 1.2 else "drive"
+                if act.get("distance_km") is None:
+                    act["distance_km"] = round(dist_km, 2)
                 if dist_km > 40.0:
                     logger.warning(
                         "GEO_FEASIBILITY_WARNING destination=%r title=%r dist_km=%.1f",
@@ -558,7 +659,7 @@ class PlanningEngine:
         _provider_stats: dict[str, int] = {
             "google": 0, "geoapify": 0, "none": 0,
             "attractions_found": 0, "restaurants_found": 0,
-            "verified": 0, "rejected": 0,
+            "verified": 0, "location_only_matches": 0, "rejected": 0,
         }
         _rejection_reasons: list[dict] = []
 
@@ -734,8 +835,13 @@ class PlanningEngine:
 
                 source_id = enriched.get("source_id") or enriched.get("place_id")
                 provider = enriched.get("provider_used", enriched.get("source", "unknown"))
-                is_verified_flag = bool(enriched.get("verified", True))
+                ver_info = enriched.get("verification")
+                if ver_info is not None:
+                    is_verified_flag = bool(ver_info.get("identity_verified"))
+                else:
+                    is_verified_flag = bool(enriched.get("verified", provider == "google"))
                 activity["verified"] = is_verified_flag
+                activity["verification"] = ver_info
                 activity["place_provider"] = provider
                 activity["place_id"] = source_id
                 activity["rating"] = enriched.get("rating")
@@ -745,6 +851,11 @@ class PlanningEngine:
                     else enriched.get("reviews_count")
                 )
                 activity["place_types"] = enriched.get("place_types")
+                activity["phone_number"] = enriched.get("phone_number")
+                activity["price_range"] = enriched.get("price_range")
+                activity["photo_attributions"] = list(enriched.get("photo_attributions") or [])
+                activity["tourism_tier"] = enriched.get("tourism_tier")
+                activity["tourism_score"] = enriched.get("tourism_score")
                 activity["website"] = enriched.get("website")
                 activity["google_maps_url"] = enriched.get("google_maps_url")
                 activity["business_status"] = enriched.get("business_status")
@@ -772,6 +883,18 @@ class PlanningEngine:
                         rating=enriched.get("rating"),
                         address=enriched.get("address"),
                     )
+                elif is_meal:
+                    self._consistency_validator.validate_and_fix_meal(
+                        activity,
+                        place_name=enriched["matched_place_name"],
+                        place_types=place_types,
+                        destination=request.destination,
+                        meal_type=str(meal_type or ""),
+                        rating=enriched.get("rating"),
+                        address=enriched.get("address"),
+                        price_range=enriched.get("price_range"),
+                        source=str(provider),
+                    )
 
                 if source_id:
                     used_place_ids.add(source_id)
@@ -798,6 +921,8 @@ class PlanningEngine:
                     _provider_stats["attractions_found"] += 1
                 if is_verified_flag:
                     _provider_stats["verified"] += 1
+                elif "geoapify" in provider:
+                    _provider_stats["location_only_matches"] += 1
                 else:
                     _provider_stats["rejected"] += 1
                     _rejection_reasons.append({
@@ -808,6 +933,7 @@ class PlanningEngine:
 
             elif enriched is None:
                 activity["verified"] = False
+                activity["verification"] = build_verification_info(None)
                 activity["place_provider"] = "none"
                 if is_meal:
                     activity["category"] = "meal"
@@ -816,6 +942,7 @@ class PlanningEngine:
                         "found": False,
                         "source": "google",
                         "reason": "no_tourist_relevant_candidate",
+                        "verification": activity["verification"],
                     }
                     _provider_stats["rejected"] += 1
                     _rejection_reasons.append({
@@ -836,7 +963,7 @@ class PlanningEngine:
                     if str(a.get("category") or "").lower() in (
                         "sights", "culture", "nature", "shopping", "adventure", "attraction", "museum"
                     )
-                    and a.get("verified") is True
+                    and (a.get("verified") is True or (a.get("place_enrichment") or {}).get("found") is True)
                 ]
                 if len(genuine_attractions) >= 3:
                     continue
@@ -845,27 +972,26 @@ class PlanningEngine:
                 anchor = day_anchors.get(day_idx)
 
                 while len(genuine_attractions) < 3 and available_times:
-                    # Pick closest unused operational attraction from pre_pool
-                    next_cand = None
-                    best_dist = float("inf")
-                    for cand in pre_pool:
-                        cid = cand.get("place_id")
-                        if not cid or cid in used_place_ids:
-                            continue
-                        if str(cand.get("category") or "").lower() == "meal":
-                            continue
-                        if cand.get("business_status") in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
-                            continue
-                        if anchor and cand.get("lat") is not None and cand.get("lon") is not None:
-                            d = _haversine_km(anchor[0], anchor[1], float(cand["lat"]), float(cand["lon"]))
-                            if d < best_dist:
-                                best_dist = d
-                                next_cand = cand
-                        elif next_cand is None:
-                            next_cand = cand
-                            break
-                    if next_cand is None:
+                    # Pick closest unused operational attraction from pre_pool (Google + high tier first)
+                    eligible = [
+                        cand for cand in pre_pool
+                        if cand.get("place_id")
+                        and cand.get("place_id") not in used_place_ids
+                        and str(cand.get("category") or "").lower() != "meal"
+                        and cand.get("business_status") not in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY")
+                    ]
+                    if not eligible:
                         break
+                    eligible.sort(
+                        key=lambda cand: (
+                            0 if cand.get("source") == "google" else 1,
+                            -float(cand.get("tourism_score") or 0.0),
+                            _haversine_km(anchor[0], anchor[1], float(cand["lat"]), float(cand["lon"]))
+                            if (anchor and cand.get("lat") is not None and cand.get("lon") is not None)
+                            else 0.0,
+                        )
+                    )
+                    next_cand = eligible[0]
 
                     slot_time = available_times.pop(0)
                     new_act = _build_backfill_activity(next_cand, request.destination, slot_time)
@@ -880,7 +1006,10 @@ class PlanningEngine:
                     elif "geoapify" in str(next_cand.get("source") or ""):
                         _provider_stats["geoapify"] += 1
                     _provider_stats["attractions_found"] += 1
-                    _provider_stats["verified"] += 1
+                    if new_act.get("verified") is True:
+                        _provider_stats["verified"] += 1
+                    else:
+                        _provider_stats["location_only_matches"] += 1
                 day["activities"] = acts
 
         enrich_latency_ms = (time.monotonic() - t_enrich) * 1000
@@ -1037,41 +1166,27 @@ class PlanningEngine:
             )
             else ("geoapify" if fallback_used else "none")
         )
-        logger.info(
-            "GOOGLE_PLACES_PIPELINE_SUMMARY destination=%r google_called=%s calls=%d "
-            "results=%d google_verified=%d geoapify_fallback=%d rejected=%d errors=%d "
-            "latency_ms=%d pre_llm_attractions=%d pre_llm_restaurants=%d",
-            request.destination,
-            google_places_called,
-            g_calls,
-            g_results,
-            _provider_stats["google"],
-            _provider_stats["geoapify"],
-            _provider_stats["rejected"],
-            g_errors,
-            g_latency_ms,
-            len(getattr(planning_ctx, "candidate_attractions", []) or []),
-            len(getattr(planning_ctx, "candidate_restaurants", []) or []),
-        )
-        fallback_reason = (
-            fallback_reasons_seen[0]
-            if fallback_reasons_seen
-            else getattr(planning_ctx, "places_fallback_reason", "")
-        )
-        # Reconcile final destination coverage telemetry
+        # Reconcile final destination coverage & 16-field diagnostics telemetry
         selected_attractions: list[dict] = []
+        selected_restaurants: list[dict] = []
         selected_ids: set[str] = set()
         final_cat_dist: dict[str, int] = {}
+        final_provider_dist: dict[str, int] = {}
         for day in days:
             for act in day.get("activities", []):
                 cat_low = str(act.get("category") or "other").lower()
                 final_cat_dist[cat_low] = final_cat_dist.get(cat_low, 0) + 1
-                if cat_low != "meal" and act.get("verified") is True:
+                prov_label = str(act.get("place_provider") or "unknown")
+                final_provider_dist[prov_label] = final_provider_dist.get(prov_label, 0) + 1
+                if cat_low == "meal":
+                    selected_restaurants.append(act)
+                elif cat_low != "transport":
                     selected_attractions.append(act)
                     if act.get("place_id"):
                         selected_ids.add(str(act["place_id"]))
 
         coverage_dict = dict(getattr(planning_ctx, "destination_coverage", {}) or {})
+        pre_diag = dict(getattr(planning_ctx, "places_diagnostics", {}) or {})
         pre_pool_all = list(getattr(planning_ctx, "candidate_attractions", []) or [])
         omitted_list = [
             {"name": str(c.get("name") or ""), "reason": "time_or_day_capacity_limit"}
@@ -1083,6 +1198,78 @@ class PlanningEngine:
         coverage_dict["omission_reasons"] = omitted_list[:15]
         coverage_dict["final_category_distribution"] = final_cat_dist
         planning_ctx.destination_coverage = coverage_dict
+
+        google_failure_reason = str(
+            pre_diag.get("google_api_failure_reason")
+            or (
+                google_stats_after.get("last_failure_reason", "")
+                if isinstance(google_stats_after, dict)
+                else ""
+            )
+            or fallback_reason
+            or ""
+        )
+        geo_clusters = list(getattr(planning_ctx, "geo_clusters", []) or [])
+        pipeline_diagnostics = {
+            "google_api_called": bool(google_places_called or pre_diag.get("google_api_called")),
+            "google_api_success": bool(
+                pre_diag.get("google_api_success")
+                or _provider_stats["google"] > 0
+                or g_results > 0
+            ),
+            "google_api_failure_reason": google_failure_reason,
+            "google_candidates_found": int(
+                pre_diag.get("google_candidates_found") or _provider_stats["google"]
+            ),
+            "geoapify_api_called": bool(fallback_used or pre_diag.get("geoapify_api_called")),
+            "geoapify_candidates_found": int(
+                pre_diag.get("geoapify_candidates_found") or _provider_stats["geoapify"]
+            ),
+            "merged_candidates": int(
+                pre_diag.get("merged_candidates")
+                or (len(pre_pool_all) + len(getattr(planning_ctx, "candidate_restaurants", []) or []))
+            ),
+            "verified_candidates": _provider_stats["verified"],
+            "location_only_matches": _provider_stats["location_only_matches"],
+            "rejected_candidates": int(
+                coverage_dict.get("attractions_rejected", 0) + _provider_stats["rejected"]
+            ),
+            "duplicate_candidates": int(coverage_dict.get("duplicates_removed", 0)),
+            "tourism_relevance_distribution": dict(
+                pre_diag.get("tourism_relevance_distribution") or {}
+            ),
+            "geographical_clusters": geo_clusters,
+            "selected_attractions": len(selected_attractions),
+            "selected_restaurants": len(selected_restaurants),
+            "final_provider_distribution": final_provider_dist,
+        }
+        planning_ctx.places_diagnostics = pipeline_diagnostics
+
+        logger.info(
+            "GOOGLE_PLACES_PIPELINE_SUMMARY destination=%r google_api_called=%s "
+            "google_api_success=%s google_api_failure_reason=%r google_candidates_found=%d "
+            "geoapify_api_called=%s geoapify_candidates_found=%d merged_candidates=%d "
+            "verified_candidates=%d location_only_matches=%d rejected_candidates=%d "
+            "duplicate_candidates=%d selected_attractions=%d selected_restaurants=%d "
+            "clusters=%d provider_dist=%s latency_ms=%d",
+            request.destination,
+            pipeline_diagnostics["google_api_called"],
+            pipeline_diagnostics["google_api_success"],
+            pipeline_diagnostics["google_api_failure_reason"],
+            pipeline_diagnostics["google_candidates_found"],
+            pipeline_diagnostics["geoapify_api_called"],
+            pipeline_diagnostics["geoapify_candidates_found"],
+            pipeline_diagnostics["merged_candidates"],
+            pipeline_diagnostics["verified_candidates"],
+            pipeline_diagnostics["location_only_matches"],
+            pipeline_diagnostics["rejected_candidates"],
+            pipeline_diagnostics["duplicate_candidates"],
+            pipeline_diagnostics["selected_attractions"],
+            pipeline_diagnostics["selected_restaurants"],
+            len(geo_clusters),
+            final_provider_dist,
+            g_latency_ms,
+        )
 
         _google_trace = {
             "place_provider": provider_used_label,
@@ -1096,17 +1283,20 @@ class PlanningEngine:
             "queries": g_queries,
             "results_returned": g_results,
             "verified": _provider_stats["verified"],
+            "location_only_matches": _provider_stats["location_only_matches"],
             "rejected": _provider_stats["rejected"],
             "fallback_used": fallback_used,
             "fallback_reason": fallback_reason,
             "coverage": coverage_dict,
-            "geo_clusters": list(getattr(planning_ctx, "geo_clusters", []) or []),
+            "geo_clusters": geo_clusters,
+            "diagnostics": pipeline_diagnostics,
             "errors": g_errors,
             "latency_ms": g_latency_ms,
             "candidate_stats": {
                 "attractions_found": _provider_stats["attractions_found"],
                 "restaurants_found": _provider_stats["restaurants_found"],
                 "verified": _provider_stats["verified"],
+                "location_only_matches": _provider_stats["location_only_matches"],
                 "rejected": _provider_stats["rejected"],
                 "google_results": _provider_stats["google"],
                 "geoapify_results": _provider_stats["geoapify"],

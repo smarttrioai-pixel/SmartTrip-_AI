@@ -117,6 +117,7 @@ class SCIFOrchestrator:
         # blocking the entire pipeline.
         # ----------------------------------------------------------------
         _AGENT_TIMEOUT = 15.0
+        _PLACE_AGENT_TIMEOUT = 28.0
 
         # ----------------------------------------------------------------
         # Stage: User Profile (must run first — preferences feed other agents)
@@ -373,18 +374,20 @@ class SCIFOrchestrator:
                         num_days=num_days,
                         boundingbox=bbox,
                     ),
-                    timeout=_AGENT_TIMEOUT,
+                    timeout=_PLACE_AGENT_TIMEOUT,
                 )
             except Exception as exc:
                 logger.warning("SCIF pre-LLM PlaceAgent failed: %s", exc)
-                return None
+                return {"_error": str(exc)}
 
         (live_ctx, weather_constraints, weather_output), places_res = await asyncio.gather(
             _run_weather(),
             _run_places_pre_llm(),
         )
 
-        if places_res is not None:
+        if isinstance(places_res, dict) and "_error" not in places_res:
+            from urllib.parse import quote
+            from app.cognitive.destination_intelligence import build_verification_info
             from app.cognitive.place_consistency import classify_place_category
 
             def _serialize_cand(c, *, is_meal: bool = False) -> dict:
@@ -393,6 +396,12 @@ class SCIFOrchestrator:
                     fallback_category="meal" if is_meal else "sights",
                     is_meal=is_meal,
                     place_name=c.name,
+                )
+                extra = getattr(c, "extra", None) or {}
+                photo_ref = getattr(c, "photo_reference", None)
+                image_url = (
+                    f"/api/v1/places/photo?ref={quote(str(photo_ref), safe='')}&max_width=800"
+                    if photo_ref else None
                 )
                 return {
                     "place_id": c.place_id,
@@ -408,6 +417,13 @@ class SCIFOrchestrator:
                     "business_status": c.business_status,
                     "google_maps_url": getattr(c, "google_maps_url", None),
                     "website": getattr(c, "website", None),
+                    "phone_number": getattr(c, "phone", None),
+                    "price_range": getattr(c, "price_range", None),
+                    "image_url": image_url,
+                    "photo_attributions": list(getattr(c, "photo_attributions", []) or []),
+                    "tourism_tier": extra.get("tourism_tier"),
+                    "tourism_score": extra.get("tourism_score"),
+                    "verification": build_verification_info(c),
                     "source": c.source,
                 }
 
@@ -424,6 +440,16 @@ class SCIFOrchestrator:
             ctx.destination_bounds = dict(places_res.get("bounds") or {})
             ctx.destination_coverage = dict(places_res.get("coverage") or {})
             ctx.geo_clusters = list(places_res.get("clusters") or [])
+            ctx.places_diagnostics = {
+                "google_api_called": bool(places_res.get("google_called", False)),
+                "google_api_success": bool(places_res.get("google_success", False)),
+                "google_api_failure_reason": str(places_res.get("google_failure_reason", "")),
+                "google_candidates_found": int(places_res.get("google_candidates_found", 0)),
+                "geoapify_api_called": bool(places_res.get("geoapify_called", False)),
+                "geoapify_candidates_found": int(places_res.get("geoapify_candidates_found", 0)),
+                "merged_candidates": int(places_res.get("merged_candidates", 0)),
+                "tourism_relevance_distribution": dict(places_res.get("tourism_relevance_distribution") or {}),
+            }
 
             total_places = len(ctx.candidate_attractions) + len(ctx.candidate_restaurants)
             places_status = "ok" if total_places > 0 else "unavailable"
@@ -452,6 +478,22 @@ class SCIFOrchestrator:
                 latency_ms=float(places_res.get("latency_ms", 0.0)),
                 items=total_places,
                 data_source=ctx.places_provider_used,
+            ))
+        elif isinstance(places_res, dict) and "_error" in places_res:
+            err_msg = str(places_res.get("_error") or "place_agent_failed")
+            ctx.places_fallback_reason = err_msg
+            ctx.places_diagnostics = {
+                "google_api_called": False,
+                "google_api_success": False,
+                "google_api_failure_reason": err_msg,
+            }
+            ctx.add_agent_output(AgentOutput(
+                agent_name="PlaceAgent",
+                status="error",
+                data_source="none",
+                contribution_summary=f"Pre-LLM place retrieval failed: {err_msg}",
+                items_returned=0,
+                details={"error": err_msg},
             ))
         ctx.live_context = live_ctx
         ctx.weather_constraints = weather_constraints

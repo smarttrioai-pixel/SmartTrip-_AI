@@ -84,6 +84,31 @@ export interface ScifPipeline {
   scif_constraints: string[];
   agent_outputs: AgentOutput[];
   pipeline_stages: PipelineStage[];
+  places?: {
+    api_called?: boolean;
+    provider_used?: string;
+    fallback_used?: boolean;
+    fallback_reason?: string;
+    attractions_retrieved?: number;
+    restaurants_retrieved?: number;
+    geo_clusters?: Array<{ label?: string; suggested_day?: number; places?: string[] }>;
+    diagnostics?: {
+      google_api_called?: boolean;
+      google_api_success?: boolean;
+      google_api_failure_reason?: string;
+      google_candidates_found?: number;
+      geoapify_api_called?: boolean;
+      geoapify_candidates_found?: number;
+      merged_candidates?: number;
+      verified_candidates?: number;
+      location_only_matches?: number;
+      rejected_candidates?: number;
+      duplicate_candidates?: number;
+      selected_attractions?: number;
+      selected_restaurants?: number;
+      final_provider_distribution?: Record<string, number>;
+    };
+  };
 }
 
 /**

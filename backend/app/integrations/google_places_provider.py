@@ -126,21 +126,34 @@ RESTAURANT_INCLUDED_TYPES: list[str] = [
     "bar",
 ]
 
-# Field mask for search results (cost control — no photos, no editorial summaries)
+# Field mask for search results (includes photo references for secure proxy URLs)
 _SEARCH_FIELD_MASK = (
     "places.id,places.displayName,places.formattedAddress,"
     "places.location,places.rating,places.userRatingCount,"
     "places.types,places.regularOpeningHours,places.currentOpeningHours,"
     "places.businessStatus,places.priceLevel,places.nationalPhoneNumber,"
-    "places.googleMapsUri,places.websiteUri"
+    "places.googleMapsUri,places.websiteUri,places.photos"
 )
 
 # Field mask for place details
 _DETAILS_FIELD_MASK = (
     "id,displayName,formattedAddress,location,rating,userRatingCount,"
     "types,regularOpeningHours,currentOpeningHours,businessStatus,"
-    "priceLevel,websiteUri,googleMapsUri,nationalPhoneNumber"
+    "priceLevel,websiteUri,googleMapsUri,nationalPhoneNumber,photos"
 )
+
+_PRICE_RANGE_LABELS: dict[int, str] = {
+    0: "Free",
+    1: "Budget",
+    2: "Moderate",
+    3: "Expensive",
+    4: "Very Expensive",
+}
+
+import re as _re
+_PHOTO_REF_RE = _re.compile(r"^places/[A-Za-z0-9_.-]+/photos/[A-Za-z0-9_.-]+$")
+_PHOTO_CACHE_TTL_SECONDS = 3600.0
+_PHOTO_CACHE_MAX_ENTRIES = 120
 
 _RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 _MAX_RETRIES = 2
@@ -239,6 +252,24 @@ def _parse_business_status(place_data: dict[str, Any]) -> str | None:
     return place_data.get("businessStatus")
 
 
+def _parse_photos(place_data: dict[str, Any]) -> tuple[str | None, list[str]]:
+    """Extract the first photo resource name and author attributions."""
+    photos = place_data.get("photos")
+    if not photos or not isinstance(photos, list):
+        return None, []
+    first = photos[0] if isinstance(photos[0], dict) else None
+    if not first:
+        return None, []
+    name = str(first.get("name") or "").strip()
+    if not name or not _PHOTO_REF_RE.match(name):
+        return None, []
+    attrs: list[str] = []
+    for a in (first.get("authorAttributions") or [])[:3]:
+        if isinstance(a, dict) and a.get("displayName"):
+            attrs.append(str(a["displayName"]).strip())
+    return name, attrs
+
+
 def _normalize_candidate(place: dict[str, Any], *, source_lat: float, source_lon: float) -> PlaceCandidate | None:
     """Convert a raw Google Places result to a normalized PlaceCandidate."""
     name = (place.get("displayName") or {}).get("text") or ""
@@ -280,6 +311,7 @@ def _normalize_candidate(place: dict[str, Any], *, source_lat: float, source_lon
         }
         price_level = price_map.get(str(price_raw))
 
+    photo_ref, photo_attrs = _parse_photos(place)
     return PlaceCandidate(
         place_id=place_id,
         name=name,
@@ -296,6 +328,10 @@ def _normalize_candidate(place: dict[str, Any], *, source_lat: float, source_lon
         source="google",
         website=place.get("websiteUri"),
         google_maps_url=place.get("googleMapsUri"),
+        phone=place.get("nationalPhoneNumber"),
+        price_range=_PRICE_RANGE_LABELS.get(price_level) if price_level is not None else None,
+        photo_reference=photo_ref,
+        photo_attributions=photo_attrs,
     )
 
 
@@ -332,6 +368,7 @@ class GooglePlacesProvider(PlaceProvider):
             "errors": 0,
             "total_latency_ms": 0,
             "queries": [],
+            "last_failure_reason": "",
         }
 
     def _ensure_runtime_attrs(self) -> None:
@@ -352,7 +389,10 @@ class GooglePlacesProvider(PlaceProvider):
                 "errors": 0,
                 "total_latency_ms": 0,
                 "queries": [],
+                "last_failure_reason": "",
             }
+        elif "last_failure_reason" not in self._stats:
+            self._stats["last_failure_reason"] = ""
 
     def get_usage_stats(self) -> dict[str, Any]:
         self._ensure_runtime_attrs()
@@ -700,12 +740,15 @@ class GooglePlacesProvider(PlaceProvider):
         except _GoogleAuthError:
             self._auth_failed = True
             self._stats["errors"] += 1
+            self._stats["last_failure_reason"] = "google_auth_failed_http_401_403"
             return []
         latency_ms = round((time.perf_counter() - start) * 1000)
         self._stats["total_latency_ms"] += latency_ms
 
         if data is None:
             self._stats["errors"] += 1
+            if not self._stats.get("last_failure_reason"):
+                self._stats["last_failure_reason"] = "google_http_or_timeout_error"
             logger.warning(
                 "provider=google operation=%s lat=%.4f lon=%.4f results=0 latency_ms=%d",
                 operation_label, lat, lon, latency_ms,
@@ -817,12 +860,15 @@ class GooglePlacesProvider(PlaceProvider):
         except _GoogleAuthError:
             self._auth_failed = True
             self._stats["errors"] += 1
+            self._stats["last_failure_reason"] = "google_auth_failed_http_401_403"
             return []
         latency_ms = round((time.perf_counter() - start) * 1000)
         self._stats["total_latency_ms"] += latency_ms
 
         if data is None:
             self._stats["errors"] += 1
+            if not self._stats.get("last_failure_reason"):
+                self._stats["last_failure_reason"] = "google_http_or_timeout_error"
             logger.warning(
                 "provider=google operation=%s query=%r results=0 latency_ms=%d",
                 operation_label, query[:60], latency_ms,
@@ -899,6 +945,7 @@ class GooglePlacesProvider(PlaceProvider):
             }
             price_level = price_map.get(str(price_raw)) if price_raw else None
 
+            photo_ref, photo_attrs = _parse_photos(data)
             result = PlaceDetails(
                 place_id=place_id,
                 name=name,
@@ -914,6 +961,9 @@ class GooglePlacesProvider(PlaceProvider):
                 website=data.get("websiteUri"),
                 google_maps_url=data.get("googleMapsUri"),
                 phone=data.get("nationalPhoneNumber"),
+                price_range=_PRICE_RANGE_LABELS.get(price_level) if price_level is not None else None,
+                photo_reference=photo_ref,
+                photo_attributions=photo_attrs,
                 source="google",
             )
             logger.info(
@@ -966,6 +1016,56 @@ class GooglePlacesProvider(PlaceProvider):
         )
         self._geocode_cache[cache_key] = point
         return point
+
+    async def fetch_photo_media(
+        self,
+        photo_ref: str,
+        *,
+        max_width: int = 800,
+    ) -> tuple[bytes, str] | None:
+        """
+        Securely fetch image bytes for a Google Places photo resource name
+        (e.g. 'places/ChIJ.../photos/...') using server-side X-Goog-Api-Key
+        with bounded TTL caching. Never exposes the API key.
+        """
+        if not photo_ref or not _PHOTO_REF_RE.match(photo_ref):
+            return None
+        if not self._check_key("fetch_photo_media"):
+            return None
+
+        self._ensure_runtime_attrs()
+        if not hasattr(self, "_photo_cache"):
+            self._photo_cache: dict[str, tuple[float, bytes, str]] = {}
+
+        width = max(200, min(int(max_width), 1200))
+        cache_key = f"{photo_ref}:{width}"
+        now = time.monotonic()
+        cached = self._photo_cache.get(cache_key)
+        if cached and (now - cached[0]) < _PHOTO_CACHE_TTL_SECONDS:
+            return cached[1], cached[2]
+
+        url = f"{self._base_url}/{photo_ref}/media"
+        params = {"maxWidthPx": str(width)}
+        headers = {"X-Goog-Api-Key": self._api_key or ""}
+
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=True) as client:
+                resp = await client.get(url, params=params, headers=headers)
+            if resp.status_code in (401, 403):
+                self._auth_failed = True
+                logger.warning("provider=google operation=fetch_photo_media status=%s", resp.status_code)
+                return None
+            if resp.status_code != 200 or not resp.content:
+                return None
+            ctype = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip() or "image/jpeg"
+            if len(self._photo_cache) >= _PHOTO_CACHE_MAX_ENTRIES:
+                oldest_key = min(self._photo_cache.keys(), key=lambda k: self._photo_cache[k][0])
+                self._photo_cache.pop(oldest_key, None)
+            self._photo_cache[cache_key] = (now, resp.content, ctype)
+            return resp.content, ctype
+        except Exception as exc:
+            logger.warning("provider=google operation=fetch_photo_media error=%s", exc)
+            return None
 
 
 # ---------------------------------------------------------------------------

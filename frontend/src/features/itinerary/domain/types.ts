@@ -15,10 +15,24 @@ export interface Explanation {
 }
 
 
+export interface VerificationInfo {
+  provider: string;
+  providerPlaceId?: string | null;
+  locationVerified: boolean;
+  identityVerified: boolean;
+  tourismRelevanceVerified: boolean;
+  operationalStatusVerified: boolean;
+  verificationMethod: string;
+  verificationConfidence: number;
+  verificationBadge: string;
+  lastVerifiedAt?: string | null;
+}
+
 export interface PlaceEnrichmentInline {
   found: boolean;
   matchedPlaceName?: string | null;
   imageUrl?: string | null;
+  photoAttributions?: string[] | null;
   rating?: number | null;
   ratingScale?: string | null;
   reviewsCount?: number | null;
@@ -29,8 +43,14 @@ export interface PlaceEnrichmentInline {
   category?: string | null;
   source?: string | null;
   sourceId?: string | null;
+  phoneNumber?: string | null;
+  priceRange?: string | null;
   website?: string | null;
   googleMapsUrl?: string | null;
+  verified?: boolean | null;
+  verification?: VerificationInfo | null;
+  tourismTier?: string | null;
+  tourismScore?: number | null;
 }
 
 export interface ActivityAlternative {
@@ -69,12 +89,18 @@ export interface Activity {
   scifRejectionReason?: string | null;
   // Google/Geoapify verification data (from backend Activity schema)
   verified?: boolean | null;
+  verification?: VerificationInfo | null;
   placeProvider?: string | null;    // "google" | "geoapify"
   placeId?: string | null;          // Google place_id
   rating?: number | null;           // 0-5 Google rating
   userRatingsTotal?: number | null; // Google review count
   slotIntent?: string | null;       // AI-generated intent before enrichment
   placeTypes?: string[] | null;
+  phoneNumber?: string | null;
+  priceRange?: string | null;
+  photoAttributions?: string[] | null;
+  tourismTier?: string | null;
+  tourismScore?: number | null;
   website?: string | null;
   googleMapsUrl?: string | null;
   businessStatus?: string | null;

@@ -18,6 +18,7 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -56,10 +57,33 @@ _MICRO_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Beverage / tea / snack kiosks unsuitable as full lunch/dinner destinations
+# Generic/unnamed low-signal POI labels frequently emitted by OSM/Geoapify or vague records
+_GENERIC_POI_RE = re.compile(
+    r"^("
+    r"amusement park area|park area|tourist place|open space|"
+    r"unnamed attraction|unnamed place|unnamed|recreation area|"
+    r"public open space|green area|view point area|viewpoint area|"
+    r"picnic area|play area|garden area|city park|local park"
+    r")$",
+    re.IGNORECASE,
+)
+
+# Local neighborhood / children parks that belong to local_recreation tier unless iconic
+_LOCAL_RECREATION_NAME_RE = re.compile(
+    r"\b("
+    r"children'?s? park|kids park|childrens park|"
+    r"colony park|sector park|block park|layout park|locality park|"
+    r"municipal park|neighbourhood park|neighborhood park|"
+    r"playground|play ground|walking track|open gym|tot lot"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Beverage / tea / snack / dessert kiosks unsuitable as full meal destinations
 _SNACK_BEVERAGE_KIOSK_RE = re.compile(
-    r"\b(tea time|chai|tea stall|juice|lassi|ice cream|milkshake|soda|"
-    r"cool bar|panipuri|chat bhandar)\b",
+    r"\b(tea time|chai|irani chai|tea stall|tea point|tea bar|coffee bar|"
+    r"juice|lassi|ice cream|milkshake|soda|cool bar|panipuri|"
+    r"chat bhandar|chaat bhandar|bubble tea|boba|falooda|kulfi)\b",
     re.IGNORECASE,
 )
 
@@ -213,12 +237,20 @@ def is_noise_place(
     user_ratings_total: int | None = None,
 ) -> tuple[bool, str | None]:
     """
-    Detect non-tourist commercial/medical/civic noise and micro-plaques.
+    Detect non-tourist commercial/medical/civic noise, generic/unnamed POIs, and micro-plaques.
     Returns (True, reason) when rejected, (False, None) otherwise.
     """
     name_clean = (name or "").strip()
     if not name_clean:
         return True, "empty_name"
+
+    normalized_simple = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", name_clean.lower())).strip()
+    if _GENERIC_POI_RE.match(normalized_simple):
+        if not ((rating or 0.0) >= 4.0 and (user_ratings_total or 0) >= 500):
+            return True, "generic_or_unnamed_poi"
+
+    if "unnamed" in normalized_simple:
+        return True, "generic_or_unnamed_poi"
 
     if _NOISE_NAME_RE.search(name_clean):
         return True, "non_tourist_commercial_or_civic_noise"
@@ -226,6 +258,10 @@ def is_noise_place(
     if _MICRO_MARKER_RE.search(name_clean):
         if (user_ratings_total or 0) < 100:
             return True, "obscure_micro_marker_or_plaque"
+
+    if _LOCAL_RECREATION_NAME_RE.search(name_clean) and source == "geoapify":
+        if (user_ratings_total or 0) < 200:
+            return True, "local_recreation_unrated_park"
 
     types_low = {t.lower() for t in (types or []) if t}
     if source == "geoapify" and rating is None:
@@ -246,13 +282,50 @@ def is_noise_place(
 
 
 def is_snack_kiosk_for_main_meal(name: str, meal_type: str | None, food_query: str = "") -> bool:
-    """True when a tea/chai/juice kiosk shouldn't serve as a lunch or dinner meal."""
+    """True when a tea/chai/juice/dessert kiosk shouldn't serve as a breakfast/lunch/dinner meal."""
     mt = (meal_type or "").lower()
     fq = (food_query or "").lower()
-    if mt in ("lunch", "dinner") or any(w in fq for w in ("seafood", "biryani", "thali", "dinner", "lunch", "meal")):
-        if _SNACK_BEVERAGE_KIOSK_RE.search(name or ""):
+    explicitly_requested_beverage = any(
+        w in fq for w in ("tea", "chai", "coffee", "juice", "lassi", "ice cream", "dessert", "snack")
+    )
+    if mt in ("breakfast", "lunch", "dinner") or any(
+        w in fq for w in ("seafood", "biryani", "thali", "dinner", "lunch", "breakfast", "tiffin", "meal")
+    ):
+        if _SNACK_BEVERAGE_KIOSK_RE.search(name or "") and not explicitly_requested_beverage:
             return True
     return False
+
+
+def classify_meal_role(name: str, types: list[str] | None = None, primary_type: str = "") -> str:
+    """
+    Classify food venue role into one of:
+    - breakfast_tiffin
+    - lunch_dinner_restaurant
+    - cafe_coffee
+    - dessert_beverage_kiosk
+    - street_food
+    """
+    n_low = (name or "").lower()
+    p_low = (primary_type or "").lower()
+    t_low = {t.lower() for t in (types or []) if t} | ({p_low} if p_low else set())
+
+    if _SNACK_BEVERAGE_KIOSK_RE.search(n_low) or (
+        t_low & {"ice_cream_shop", "juice_shop", "tea_house", "dessert_shop"}
+    ):
+        return "dessert_beverage_kiosk"
+
+    if any(w in n_low for w in ("tiffin", "tiffins", "idli", "dosa", "upma", "breakfast", "mess", "darshini")):
+        return "breakfast_tiffin"
+
+    if any(w in n_low for w in ("chaat", "panipuri", "street food", "bhandar", "pav bhaji")) or (
+        "fast_food_restaurant" in t_low and "restaurant" not in p_low
+    ):
+        return "street_food"
+
+    if "cafe" in t_low or "coffee_shop" in t_low or any(w in n_low for w in ("cafe", "coffee", "roastery", "bistro")):
+        return "cafe_coffee"
+
+    return "lunch_dinner_restaurant"
 
 
 def verify_place_candidate(
@@ -261,10 +334,18 @@ def verify_place_candidate(
     is_meal: bool = False,
 ) -> tuple[bool, str, str | None]:
     """
-    Strict verification rule:
-    - Do NOT mark an attraction verified purely because Geoapify returned a text string.
-    - Returns (verified: bool, tier: str, warning: str | None).
+    Strict verification & provenance check.
+    Returns (is_usable_candidate, tier, warning).
+
+    IMPORTANT:
+    - Google Places API (New) with a real place_id -> ``google_verified``.
+    - Geoapify fallback with location/landmark metadata -> ``geoapify_location_match``
+      (usable ONLY as secondary location fallback; identity_verified remains False and
+      frontend badge NEVER displays "Verified (Geoapify)").
     """
+    if not cand or not cand.name:
+        return False, "unverified", "missing_candidate"
+
     if cand.business_status in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
         return False, "rejected", "business_closed"
 
@@ -281,24 +362,114 @@ def verify_place_candidate(
     if cand.lat is None or cand.lon is None or (cand.lat == 0.0 and cand.lon == 0.0):
         return False, "rejected", "missing_coordinates"
 
+    if not is_meal and is_food_place(cand.types, cand.name):
+        return False, "rejected", "restaurant_misclassified_as_sight"
+
     if cand.source == "google":
         if not cand.place_id:
             return False, "unverified", "missing_google_place_id"
         return True, "google_verified", None
 
-    # Secondary provider (Geoapify) requires strict metadata corroboration —
-    # never mark verified solely from a Geoapify text match.
+    # Secondary provider (Geoapify) is strictly location-only fallback — never identity-verified.
     if cand.source == "geoapify":
         has_strong_landmark = bool(_WIKI_LANDMARK_SUFFIX_RE.search(cand.name or ""))
         if not cand.address and not has_strong_landmark:
             return False, "geoapify_unverified", "geoapify_missing_corroboration"
         if is_meal:
-            return True, "geoapify_corroborated", None
+            return True, "geoapify_location_match", "location_only_geoapify_match"
         if not is_food_place(cand.types, cand.name):
-            return True, "geoapify_corroborated", None
+            return True, "geoapify_location_match", "location_only_geoapify_match"
         return False, "geoapify_unverified", "geoapify_category_unconfirmed"
 
     return False, "unverified", "unknown_provider"
+
+
+def build_verification_info(
+    cand: PlaceCandidate | None,
+    *,
+    tourism_relevance_verified: bool = True,
+    knowledge_reference: bool = False,
+) -> dict[str, Any]:
+    """
+    Build structured VerificationInfo preserving strict provider provenance.
+    Google Places API (New) alone produces ``identity_verified=True`` and
+    ``verification_badge="Google Places Verified"``.
+    Geoapify produces ``location_verified=True``, ``identity_verified=False``,
+    and ``verification_badge="Location Match · Geoapify"``.
+    """
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if cand is None:
+        if knowledge_reference:
+            return {
+                "provider": "wikipedia",
+                "provider_place_id": None,
+                "location_verified": False,
+                "identity_verified": False,
+                "tourism_relevance_verified": tourism_relevance_verified,
+                "operational_status_verified": False,
+                "verification_method": "wikipedia_knowledge_reference",
+                "verification_confidence": 0.25,
+                "verification_badge": "Wikipedia/Knowledge Reference",
+                "last_verified_at": now_iso,
+            }
+        return {
+            "provider": "ai_unverified",
+            "provider_place_id": None,
+            "location_verified": False,
+            "identity_verified": False,
+            "tourism_relevance_verified": False,
+            "operational_status_verified": False,
+            "verification_method": "unverified_ai_suggestion",
+            "verification_confidence": 0.05,
+            "verification_badge": "Unverified",
+            "last_verified_at": now_iso,
+        }
+
+    src = (cand.source or "unknown").lower()
+    has_coords = bool(cand.lat and cand.lon and (abs(cand.lat) > 0.001 or abs(cand.lon) > 0.001))
+
+    if src == "google" and cand.place_id:
+        op_verified = cand.business_status in (None, "OPERATIONAL")
+        full = has_coords and tourism_relevance_verified and op_verified
+        return {
+            "provider": "google",
+            "provider_place_id": cand.place_id,
+            "location_verified": has_coords,
+            "identity_verified": True,
+            "tourism_relevance_verified": tourism_relevance_verified,
+            "operational_status_verified": op_verified,
+            "verification_method": "google_places_api_new",
+            "verification_confidence": 0.96 if full else 0.78,
+            "verification_badge": "Google Places Verified" if full else "Partially Verified",
+            "last_verified_at": now_iso,
+        }
+
+    if src == "geoapify":
+        return {
+            "provider": "geoapify",
+            "provider_place_id": cand.place_id,
+            "location_verified": has_coords,
+            "identity_verified": False,
+            "tourism_relevance_verified": False,
+            "operational_status_verified": False,
+            "verification_method": "geoapify_location_fallback",
+            "verification_confidence": 0.45 if has_coords else 0.25,
+            "verification_badge": "Location Match · Geoapify",
+            "last_verified_at": now_iso,
+        }
+
+    return {
+        "provider": src or "unknown",
+        "provider_place_id": cand.place_id,
+        "location_verified": has_coords,
+        "identity_verified": False,
+        "tourism_relevance_verified": False,
+        "operational_status_verified": False,
+        "verification_method": "unverified_source",
+        "verification_confidence": 0.15,
+        "verification_badge": "Unverified",
+        "last_verified_at": now_iso,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -355,10 +526,22 @@ def are_near_duplicate_places(a: PlaceCandidate, b: PlaceCandidate) -> bool:
     cat_a = classify_place_category(a.types, place_name=a.name)
     cat_b = classify_place_category(b.types, place_name=b.name)
 
+    # Subset token match catches near-duplicates such as "Gokul Park" vs "Gokul Krishna Park"
+    is_subset = (ta <= tb or tb <= ta) and max(len(t) for t in (ta & tb)) >= 4
+    if is_subset and cat_a == cat_b and dist_km <= 8.0:
+        return True
+
     if jaccard >= 0.65 and dist_km < 15.0:
         if dist_km > 1.0 and cat_a != cat_b:
             return False
         return True
+
+    # Same category within 3km + matching address stem or strong token overlap
+    if dist_km <= 3.0 and cat_a == cat_b and jaccard >= 0.45:
+        addr_a = set(re.findall(r"[a-z]{4,}", (a.address or "").lower()))
+        addr_b = set(re.findall(r"[a-z]{4,}", (b.address or "").lower()))
+        if (addr_a & addr_b) or jaccard >= 0.55:
+            return True
 
     # Sibling aviation / naval / sub-exhibit museums within 450m
     a_low, b_low = a.name.lower(), b.name.lower()
@@ -538,3 +721,184 @@ class DestinationCoverageReport:
             "geoapify_results": self.geoapify_results,
             "category_distribution": self.category_distribution,
         }
+
+
+# ---------------------------------------------------------------------------
+# Configurable Tourism Relevance Scoring Engine (Destination-Agnostic)
+# ---------------------------------------------------------------------------
+
+DEFAULT_TOURISM_WEIGHTS: dict[str, float] = {
+    "provider_authority": 0.16,
+    "place_types": 0.16,
+    "review_count_log": 0.22,
+    "rating_quality": 0.12,
+    "editorial_summary": 0.08,
+    "landmark_keyword_signal": 0.12,
+    "photo_availability": 0.05,
+    "category_specificity": 0.05,
+    "distance_suitability": 0.04,
+    "local_park_or_generic_penalty": -0.24,
+}
+
+_ICONIC_TYPES = frozenset({
+    "tourist_attraction", "museum", "historical_landmark", "cultural_landmark",
+    "national_park", "zoo", "aquarium", "amusement_park", "monument",
+    "observation_deck", "observatory", "marina", "beach", "hindu_temple",
+    "buddhist_temple", "church", "mosque", "palace", "fort", "castle",
+    "performing_arts_theater", "botanical_garden", "planetarium",
+})
+
+_LANDMARK_KEYWORD_RE = re.compile(
+    r"\b("
+    r"museum|submarine|aircraft|naval|heritage|fort|palace|citadel|"
+    r"temple|cathedral|basilica|sanctuary|national park|zoological|zoo|"
+    r"aquarium|botanical|lighthouse|memorial|monument|viewpoint|view point|"
+    r"waterfall|falls|caves?|island|beach|planetarium|observatory|"
+    r"dam|reservoir|ghat|palace|stupa|garden|lake|hilltop|hill station"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class TourismRelevanceResult:
+    score: float
+    tier: str
+    reasons: list[str]
+    is_generic: bool
+    weight_breakdown: dict[str, float]
+
+
+class TourismRelevanceEngine:
+    """
+    Universal, configurable 10-factor tourism relevance scoring engine.
+    Classifies candidates into:
+    - iconic
+    - major
+    - secondary
+    - local_recreation
+    - low_value_or_generic
+    """
+
+    def __init__(self, weights: dict[str, float] | None = None) -> None:
+        self.weights = {**DEFAULT_TOURISM_WEIGHTS, **(weights or {})}
+
+    def score(
+        self,
+        cand: PlaceCandidate,
+        *,
+        wiki_titles_lower: set[str] | None = None,
+        center_lat: float | None = None,
+        center_lon: float | None = None,
+    ) -> TourismRelevanceResult:
+        name = (cand.name or "").strip()
+        n_low = name.lower()
+        t_low = {t.lower() for t in (cand.types or []) if t}
+        reasons: list[str] = []
+        breakdown: dict[str, float] = {}
+
+        # 1. Provider authority
+        prov_sig = 1.0 if cand.source == "google" else (0.25 if cand.source == "geoapify" else 0.0)
+        breakdown["provider_authority"] = round(prov_sig * self.weights["provider_authority"], 4)
+
+        # 2. Place types richness
+        iconic_hits = len(t_low & _ICONIC_TYPES)
+        type_sig = min(1.0, iconic_hits * 0.45) if iconic_hits else (0.25 if "park" in t_low else 0.1)
+        breakdown["place_types"] = round(type_sig * self.weights["place_types"], 4)
+
+        # 3. Log-scaled review volume
+        reviews = max(int(cand.user_ratings_total or 0), 0)
+        rev_sig = min(1.0, math.log10(reviews + 1) / 4.2)
+        breakdown["review_count_log"] = round(rev_sig * self.weights["review_count_log"], 4)
+
+        # 4. Rating quality
+        rat_sig = 0.0
+        if cand.rating is not None:
+            rat_sig = max(0.0, min(1.0, (float(cand.rating) - 2.5) / 2.5))
+        breakdown["rating_quality"] = round(rat_sig * self.weights["rating_quality"], 4)
+
+        # 5. Editorial summary / Wikipedia landmark alignment
+        wiki_hit = bool(
+            wiki_titles_lower
+            and any(wt in n_low or n_low in wt for wt in wiki_titles_lower if len(wt) >= 5)
+        )
+        summary_sig = 1.0 if (cand.summary or wiki_hit) else 0.0
+        if wiki_hit:
+            reasons.append("wikipedia_landmark_match")
+        breakdown["editorial_summary"] = round(summary_sig * self.weights["editorial_summary"], 4)
+
+        # 6. Landmark naming signal
+        lm_sig = 1.0 if _LANDMARK_KEYWORD_RE.search(name) else 0.0
+        breakdown["landmark_keyword_signal"] = round(lm_sig * self.weights["landmark_keyword_signal"], 4)
+
+        # 7. Photo availability
+        photo_sig = 1.0 if cand.photo_reference else 0.0
+        breakdown["photo_availability"] = round(photo_sig * self.weights["photo_availability"], 4)
+
+        # 8. Category specificity
+        vague_only = t_low.issubset({"point_of_interest", "establishment", "park", "playground"})
+        spec_sig = 0.25 if vague_only else 1.0
+        breakdown["category_specificity"] = round(spec_sig * self.weights["category_specificity"], 4)
+
+        # 9. Distance suitability
+        dist_sig = 0.8
+        if center_lat and center_lon and cand.lat and cand.lon:
+            d_km = haversine_km(center_lat, center_lon, cand.lat, cand.lon)
+            if d_km <= 18.0:
+                dist_sig = 1.0
+            elif d_km <= 40.0:
+                dist_sig = 0.65
+            else:
+                dist_sig = 0.2
+        breakdown["distance_suitability"] = round(dist_sig * self.weights["distance_suitability"], 4)
+
+        # 10. Local neighborhood park / generic recreation penalty
+        norm_simple = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", n_low)).strip()
+        is_generic = bool(_GENERIC_POI_RE.match(norm_simple) or "unnamed" in norm_simple)
+        is_local_rec_name = bool(_LOCAL_RECREATION_NAME_RE.search(name))
+        is_small_park = (
+            ("park" in t_low or "park" in n_low or "playground" in t_low)
+            and not (t_low & (_ICONIC_TYPES - {"botanical_garden"}))
+            and not any(w in n_low for w in ("national", "zoological", "biological", "deer", "heritage", "central", "theme", "water park", "amusement"))
+            and reviews < 500
+        )
+        pen_sig = 0.0
+        if is_generic:
+            pen_sig = 1.0
+            reasons.append("generic_poi_label")
+        elif is_local_rec_name and reviews < 800:
+            pen_sig = 0.9
+            reasons.append("local_recreation_park")
+        elif is_small_park:
+            pen_sig = 0.65
+            reasons.append("small_neighborhood_park")
+        breakdown["local_park_or_generic_penalty"] = round(
+            pen_sig * self.weights["local_park_or_generic_penalty"], 4
+        )
+
+        raw_score = sum(breakdown.values())
+        score = round(max(0.0, min(1.0, raw_score)), 4)
+
+        # Determine tier
+        if is_generic:
+            tier = "low_value_or_generic"
+        elif (is_local_rec_name and reviews < 800) or (is_small_park and not wiki_hit):
+            tier = "local_recreation"
+        elif cand.source == "google" and (score >= 0.72 or (reviews >= 2000 and (cand.rating or 0) >= 4.1) or (wiki_hit and reviews >= 300)):
+            tier = "iconic"
+            reasons.append("iconic_verified_attraction")
+        elif cand.source == "google" and (score >= 0.54 or (reviews >= 400 and (cand.rating or 0) >= 4.0)):
+            tier = "major"
+            reasons.append("major_verified_attraction")
+        elif score >= 0.36:
+            tier = "secondary"
+        else:
+            tier = "low_value_or_generic"
+
+        return TourismRelevanceResult(
+            score=score,
+            tier=tier,
+            reasons=reasons,
+            is_generic=is_generic,
+            weight_breakdown=breakdown,
+        )

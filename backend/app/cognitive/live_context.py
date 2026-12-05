@@ -392,6 +392,7 @@ class CognitivePlanningContext:
     destination_bounds: dict[str, Any] = field(default_factory=dict)
     destination_coverage: dict[str, Any] = field(default_factory=dict)
     geo_clusters: list[dict[str, Any]] = field(default_factory=list)
+    places_diagnostics: dict[str, Any] = field(default_factory=dict)
 
     # --- LLM execution & validation trace ---
     llm_model_used: str = ""
@@ -454,6 +455,7 @@ class CognitivePlanningContext:
                 "bounds": self.destination_bounds,
                 "coverage": self.destination_coverage,
                 "geo_clusters": self.geo_clusters,
+                "diagnostics": self.places_diagnostics,
             },
             "llm": {
                 "provider": self.llm_provider,
@@ -521,6 +523,7 @@ class CognitiveContext:
             "place_provider": self.provider_trace.get("place_provider", "unknown"),
             "candidate_stats": self.provider_trace.get("candidate_stats", {}),
             "rejected_slots": self.provider_trace.get("rejected_slots", []),
+            "places_diagnostics": self.provider_trace.get("diagnostics", {}),
         }
         # Include the full planning context trace if available
         if self.planning_context is not None:
