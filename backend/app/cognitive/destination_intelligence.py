@@ -527,9 +527,18 @@ def are_near_duplicate_places(a: PlaceCandidate, b: PlaceCandidate) -> bool:
     cat_b = classify_place_category(b.types, place_name=b.name)
 
     # Subset token match catches near-duplicates such as "Gokul Park" vs "Gokul Krishna Park"
+    # Guard against colliding on city names across distinct landmark nouns (e.g. "Bangalore Palace" vs "ISKCON Temple Bangalore")
+    a_low, b_low = a.name.lower(), b.name.lower()
+    _KIND_NOUNS = ("park", "temple", "palace", "fort", "museum", "beach", "lake", "church", "mosque", "zoo", "garden")
+    kind_a = {w for w in _KIND_NOUNS if re.search(rf"\b{w}s?\b", a_low)}
+    kind_b = {w for w in _KIND_NOUNS if re.search(rf"\b{w}s?\b", b_low)}
+    conflicting_kinds = bool(kind_a and kind_b and not (kind_a & kind_b))
     is_subset = (ta <= tb or tb <= ta) and max(len(t) for t in (ta & tb)) >= 4
-    if is_subset and cat_a == cat_b and dist_km <= 8.0:
-        return True
+    if is_subset and cat_a == cat_b and dist_km <= 8.0 and not conflicting_kinds:
+        if len(ta) >= 2 and len(tb) >= 2:
+            return True
+        if kind_a & kind_b:
+            return True
 
     if jaccard >= 0.65 and dist_km < 15.0:
         if dist_km > 1.0 and cat_a != cat_b:
@@ -544,7 +553,6 @@ def are_near_duplicate_places(a: PlaceCandidate, b: PlaceCandidate) -> bool:
             return True
 
     # Sibling aviation / naval / sub-exhibit museums within 450m
-    a_low, b_low = a.name.lower(), b.name.lower()
     if dist_km <= 0.45:
         if "museum" in a_low and "museum" in b_low:
             if (ta & tb) or (
@@ -822,13 +830,21 @@ class TourismRelevanceEngine:
             wiki_titles_lower
             and any(wt in n_low or n_low in wt for wt in wiki_titles_lower if len(wt) >= 5)
         )
-        summary_sig = 1.0 if (cand.summary or wiki_hit) else 0.0
+        has_summary = bool(getattr(cand, "summary", None) or (cand.extra or {}).get("summary"))
+        summary_sig = 1.0 if (has_summary or wiki_hit) else 0.0
         if wiki_hit:
             reasons.append("wikipedia_landmark_match")
         breakdown["editorial_summary"] = round(summary_sig * self.weights["editorial_summary"], 4)
 
-        # 6. Landmark naming signal
-        lm_sig = 1.0 if _LANDMARK_KEYWORD_RE.search(name) else 0.0
+        # 6. Landmark naming or strong landmark-type signal
+        has_landmark_type = bool(
+            t_low & {
+                "historical_landmark", "cultural_landmark", "national_park",
+                "monument", "museum", "zoo", "aquarium", "hindu_temple",
+                "botanical_garden", "observation_deck", "observatory",
+            }
+        )
+        lm_sig = 1.0 if (_LANDMARK_KEYWORD_RE.search(name) or has_landmark_type) else 0.0
         breakdown["landmark_keyword_signal"] = round(lm_sig * self.weights["landmark_keyword_signal"], 4)
 
         # 7. Photo availability
@@ -857,7 +873,8 @@ class TourismRelevanceEngine:
         is_generic = bool(_GENERIC_POI_RE.match(norm_simple) or "unnamed" in norm_simple)
         is_local_rec_name = bool(_LOCAL_RECREATION_NAME_RE.search(name))
         is_small_park = (
-            ("park" in t_low or "park" in n_low or "playground" in t_low)
+            cand.source == "google"
+            and ("park" in t_low or "park" in n_low or "playground" in t_low)
             and not (t_low & (_ICONIC_TYPES - {"botanical_garden"}))
             and not any(w in n_low for w in ("national", "zoological", "biological", "deer", "heritage", "central", "theme", "water park", "amusement"))
             and reviews < 500
@@ -879,6 +896,11 @@ class TourismRelevanceEngine:
         raw_score = sum(breakdown.values())
         score = round(max(0.0, min(1.0, raw_score)), 4)
 
+        has_fallback_landmark_signal = bool(
+            (t_low & (_ICONIC_TYPES | {"heritage", "cultural", "sights", "park"}))
+            or _LANDMARK_KEYWORD_RE.search(name)
+        )
+
         # Determine tier
         if is_generic:
             tier = "low_value_or_generic"
@@ -890,7 +912,7 @@ class TourismRelevanceEngine:
         elif cand.source == "google" and (score >= 0.54 or (reviews >= 400 and (cand.rating or 0) >= 4.0)):
             tier = "major"
             reasons.append("major_verified_attraction")
-        elif score >= 0.36:
+        elif score >= 0.36 or (cand.source == "geoapify" and has_fallback_landmark_signal):
             tier = "secondary"
         else:
             tier = "low_value_or_generic"

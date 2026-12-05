@@ -339,7 +339,7 @@ class TouristRanker:
                 score += 0.12
             elif tr.tier == "local_recreation":
                 score -= 0.28
-            elif tr.tier == "low_value_or_generic":
+            elif tr.tier == "low_value_or_generic" and (tr.is_generic or c.source == "google"):
                 score -= 0.35
 
             # Google primary authority bonus when non-commercial and rated

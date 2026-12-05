@@ -1199,6 +1199,11 @@ class PlanningEngine:
         coverage_dict["final_category_distribution"] = final_cat_dist
         planning_ctx.destination_coverage = coverage_dict
 
+        fallback_reason = (
+            fallback_reasons_seen[0]
+            if fallback_reasons_seen
+            else getattr(planning_ctx, "places_fallback_reason", "")
+        )
         google_failure_reason = str(
             pre_diag.get("google_api_failure_reason")
             or (
