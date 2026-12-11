@@ -130,7 +130,22 @@ class Settings(BaseSettings):
 
     GROQ_ITINERARY_MAX_TOKENS: int = Field(
         default=3200,
-        description="Maximum completion tokens reserved for itinerary generation JSON.",
+        description="Maximum completion tokens reserved for single-shot itinerary JSON.",
+    )
+
+    GROQ_STRUCTURE_MAX_TOKENS: int = Field(
+        default=900,
+        description="Maximum completion tokens for Stage A trip structure allocation JSON.",
+    )
+
+    GROQ_DAILY_MAX_TOKENS: int = Field(
+        default=1400,
+        description="Maximum completion tokens per day for Stage B daily itinerary JSON.",
+    )
+
+    TRIP_GENERATION_TIMEOUT_SECONDS: float = Field(
+        default=110.0,
+        description="Overall server deadline (seconds) for staged multi-day trip generation.",
     )
 
     @field_validator("GROQ_ITINERARY_MODEL", "GROQ_CHAT_MODEL", "GROQ_FALLBACK_MODEL")

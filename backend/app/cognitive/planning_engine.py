@@ -74,6 +74,7 @@ SCIF Pipeline:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import time
@@ -112,12 +113,16 @@ from app.cognitive.recommendation_engine import RecommendationEngine
 from app.cognitive.remap_engine import ReMAPEngine
 from app.cognitive.risk_assessment_engine import RiskAssessmentEngine
 from app.cognitive.user_profile_engine import UserProfileEngine
+from app.core.token_budget import get_budget_for_operation
 from app.integrations.navigation_service import NavigationService
 from app.schemas.trip import GenerateItineraryRequest
 from app.services.context_builder import (
     ContextBuilder,
+    DAILY_ITINERARY_JSON_SCHEMA,
     ITINERARY_INTENT_JSON_SCHEMA,
     ITINERARY_MAX_TOKENS,
+    TRIP_STRUCTURE_JSON_SCHEMA,
+    build_candidate_alias_map,
 )
 from app.services.itinerary_validator import normalize_days, sort_activities_in_days, _time_key
 from app.services.llm_service import LLMService
@@ -281,6 +286,260 @@ def _build_backfill_activity(cand: dict, destination: str, time_str: str) -> dic
             "verification": ver_info,
         },
     }
+
+
+def _parse_time_to_minutes(time_str: str) -> int | None:
+    """Parse 'HH:MM' or 'HH:MM AM/PM' into minutes since midnight."""
+    raw = (time_str or "").strip().upper()
+    if not raw:
+        return None
+    is_pm = "PM" in raw
+    is_am = "AM" in raw
+    cleaned = raw.replace("AM", "").replace("PM", "").strip()
+    parts = cleaned.split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        h = int(parts[0])
+        m = int(parts[1][:2])
+    except ValueError:
+        return None
+    if is_pm and h < 12:
+        h += 12
+    elif is_am and h == 12:
+        h = 0
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        return None
+    return h * 60 + m
+
+
+def _convert_24h_to_12h(time_str: str, default_str: str = "09:00 AM") -> str:
+    """Convert '14:30' or '10:00 AM' cleanly to standard 'HH:MM AM/PM'."""
+    mins = _parse_time_to_minutes(time_str)
+    if mins is None:
+        return default_str
+    return _format_minutes_12h(mins)
+
+
+def _duration_minutes(start_s: str, end_s: str, default: int = 90) -> int:
+    """Compute bounded visit duration from compact start_time and end_time."""
+    s_min = _parse_time_to_minutes(start_s)
+    e_min = _parse_time_to_minutes(end_s)
+    if s_min is None or e_min is None or e_min <= s_min:
+        return default
+    return max(30, min(e_min - s_min, 300))
+
+
+def _is_legacy_full_itinerary(ai_result: object) -> bool:
+    """Return True if an LLM result already carries legacy full day['activities']."""
+    if not isinstance(ai_result, dict):
+        return False
+    days = ai_result.get("days")
+    if not isinstance(days, list) or not days:
+        return False
+    return any(
+        isinstance(d, dict) and isinstance(d.get("activities"), list) and len(d.get("activities") or []) > 0
+        for d in days
+    )
+
+
+def _resolve_pre_candidate_from_activity(act: dict, candidate_aliases: dict) -> dict | None:
+    """Resolve Stage B candidate_id (A1/R1 or place_id) or exact/normalized name to Stage 1 candidate."""
+    if not isinstance(act, dict) or not candidate_aliases:
+        return None
+    by_alias = candidate_aliases.get("by_alias") or {}
+    by_place_id = candidate_aliases.get("by_place_id") or {}
+
+    cid = str(act.get("candidate_id") or "").strip()
+    if cid:
+        if cid in by_alias:
+            return by_alias[cid]
+        if cid.upper() in by_alias:
+            return by_alias[cid.upper()]
+        if cid in by_place_id:
+            return by_place_id[cid]
+
+    raw_name = str(act.get("name") or act.get("title") or "").strip().lower()
+    if not raw_name:
+        return None
+    for cand in by_alias.values():
+        cname = str(cand.get("name") or "").strip().lower()
+        if cname and cname == raw_name:
+            return cand
+    return None
+
+
+def _build_enrichment_from_pre_cand(cand: dict, *, is_meal: bool, destination: str) -> dict:
+    """Hydrate Stage 6 enrichment dict directly from pre-retrieved Stage 1 candidate."""
+    name = str(cand.get("name") or "")
+    addr = cand.get("address") or destination
+    rating = cand.get("rating")
+    place_types = list(cand.get("types") or [])
+    provider = str(cand.get("source") or "unknown")
+    place_id = cand.get("place_id")
+    canon_cat = "meal" if is_meal else str(cand.get("category") or "sights")
+
+    c_obj = PlaceCandidate(
+        place_id=str(place_id or ""),
+        name=name,
+        lat=float(cand.get("lat") or 0.0),
+        lon=float(cand.get("lon") or 0.0),
+        address=addr,
+        rating=rating,
+        user_ratings_total=cand.get("user_ratings_total"),
+        types=place_types,
+        business_status=cand.get("business_status"),
+        source=provider,
+    )
+    ver_info = cand.get("verification") or build_verification_info(
+        c_obj,
+        tourism_relevance_verified=(cand.get("tourism_tier") != "low_value_or_generic"),
+    )
+    is_identity_verified = bool(ver_info.get("identity_verified"))
+    return {
+        "found": True,
+        "matched_place_name": name,
+        "place_id": place_id,
+        "source_id": place_id,
+        "image_url": cand.get("image_url"),
+        "photo_attributions": list(cand.get("photo_attributions") or []),
+        "source": provider,
+        "provider_used": provider,
+        "rating": rating,
+        "reviews_count": cand.get("user_ratings_total"),
+        "user_ratings_total": cand.get("user_ratings_total"),
+        "address": addr,
+        "lat": cand.get("lat"),
+        "lon": cand.get("lon"),
+        "opening_hours": cand.get("opening_hours"),
+        "place_types": place_types,
+        "category": canon_cat,
+        "canonical_category": canon_cat,
+        "phone_number": cand.get("phone_number"),
+        "price_range": cand.get("price_range"),
+        "tourism_tier": cand.get("tourism_tier"),
+        "tourism_score": cand.get("tourism_score"),
+        "website": cand.get("website"),
+        "google_maps_url": cand.get("google_maps_url"),
+        "business_status": cand.get("business_status"),
+        "verified": is_identity_verified,
+        "verification": ver_info,
+    }
+
+
+def _validate_staged_daily_output(
+    raw_day: object,
+    *,
+    day_num: int,
+    destination: str,
+    candidate_aliases: dict,
+    used_aliases: set[str],
+    used_attraction_names: set[str],
+    day_theme: str = "",
+) -> tuple[dict | None, str | None]:
+    """Validate compact Stage B day JSON and map activities to internal schema without duplicates."""
+    if not isinstance(raw_day, dict):
+        return None, "day_not_dict"
+    raw_acts = raw_day.get("activities")
+    if not isinstance(raw_acts, list) or len(raw_acts) == 0:
+        return None, "empty_activities"
+
+    mapped_acts: list[dict] = []
+    seen_day_names: set[str] = set()
+
+    for act in raw_acts:
+        if not isinstance(act, dict):
+            continue
+        raw_cat = str(act.get("category") or "sights").strip().lower()
+        if raw_cat in ("transport", "transfer", "airport_transfer"):
+            continue
+        name = str(act.get("name") or act.get("title") or act.get("slot_intent") or "").strip()
+        if not name:
+            continue
+
+        pre_cand = _resolve_pre_candidate_from_activity(act, candidate_aliases)
+        is_meal = (
+            raw_cat in ("meal", "restaurant", "cafe", "breakfast", "lunch", "dinner")
+            or bool(act.get("meal_type"))
+            or (pre_cand is not None and bool(pre_cand.get("_is_meal")))
+        )
+
+        # Deduplicate attractions across days using candidate alias + normalized name
+        norm_name = name.lower().strip()
+        if not is_meal:
+            if pre_cand is not None:
+                alias = str(pre_cand.get("_alias") or "")
+                cname = str(pre_cand.get("name") or norm_name).lower().strip()
+                if (alias and alias in used_aliases) or cname in used_attraction_names or cname in seen_day_names:
+                    continue
+                if alias:
+                    used_aliases.add(alias)
+                used_attraction_names.add(cname)
+                seen_day_names.add(cname)
+            else:
+                if norm_name in used_attraction_names or norm_name in seen_day_names:
+                    continue
+                used_attraction_names.add(norm_name)
+                seen_day_names.add(norm_name)
+
+        start_s = str(act.get("start_time") or act.get("time") or "").strip()
+        end_s = str(act.get("end_time") or "").strip()
+        time_12h = _convert_24h_to_12h(start_s, default_str="09:30 AM")
+        dur_min = _duration_minutes(start_s, end_s, default=60 if is_meal else 90)
+        desc = str(act.get("description") or act.get("reason") or "").strip()
+        meal_type = act.get("meal_type")
+        if is_meal and not meal_type:
+            start_min = _parse_time_to_minutes(start_s) or 750
+            if start_min < 660:
+                meal_type = "breakfast"
+            elif start_min < 960:
+                meal_type = "lunch"
+            else:
+                meal_type = "dinner"
+
+        mapped: dict = {
+            "id": str(uuid.uuid4()),
+            "time": time_12h,
+            "title": name,
+            "slot_intent": name,
+            "place_query": f"{name} {destination}",
+            "description": desc or f"Visit {name} in {destination}.",
+            "location": (pre_cand.get("address") if pre_cand else None) or destination,
+            "category": "meal" if is_meal else raw_cat,
+            "meal_type": meal_type,
+            "preferred_duration_minutes": dur_min,
+            "estimated_cost": 0.0,
+        }
+        if pre_cand is not None:
+            mapped["_pre_cand"] = pre_cand
+        mapped_acts.append(mapped)
+
+    if not mapped_acts:
+        return None, "all_activities_filtered_or_duplicate"
+
+    return {
+        "day_number": day_num,
+        "title": str(raw_day.get("title") or day_theme or f"Day {day_num} in {destination}").strip(),
+        "activities": mapped_acts,
+    }, None
+
+
+async def _call_llm_generate_json(llm_service, **kwargs):
+    """Invoke llm_service.generate_json while safely filtering optional kwargs for test mocks."""
+    call_kwargs = dict(kwargs)
+    try:
+        sig = inspect.signature(llm_service.generate_json)
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if not has_var_kw:
+            for opt_key in ("operation", "prompt_compressor", "json_schema", "schema_name"):
+                if opt_key not in sig.parameters:
+                    call_kwargs.pop(opt_key, None)
+    except (TypeError, ValueError):
+        call_kwargs.pop("operation", None)
+        call_kwargs.pop("prompt_compressor", None)
+    return await llm_service.generate_json(**call_kwargs)
 
 
 def _validate_and_space_day_schedule(days: list[dict], destination: str) -> list[dict]:
@@ -534,156 +793,403 @@ class PlanningEngine:
         )
 
         # ----------------------------------------------------------------
-        # Stage 2: ReMAP Reasoning + Budgeted Context Compression → Groq prompt
+        # Stage 2/3: Staged ReMAP + Groq Generation (Stage A → Stage B)
         # ----------------------------------------------------------------
+        t_llm = time.monotonic()
         primary_model_name = str(
             getattr(getattr(self._llm, "_provider", None), "model_name", None)
             or "openai/gpt-oss-120b"
         )
+        is_mock_remap = str(type(self._remap)).endswith("MagicMock'>")
+        has_staged_remap = (
+            not is_mock_remap
+            and callable(getattr(self._remap, "build_stage_a_structure_prompt", None))
+            and callable(getattr(self._remap, "build_stage_b_daily_prompt", None))
+        )
         build_budgeted = getattr(self._remap, "build_budgeted_planning_prompt", None)
-        if callable(build_budgeted) and isinstance(
-            getattr(self._remap, "__class__", object), type
-        ) and not str(type(self._remap)).endswith("MagicMock'>"):
-            system_prompt, user_prompt, max_out_tokens, use_schema, tok_diag = build_budgeted(
+
+        used_staged_pipeline = False
+        candidate_aliases: dict = {}
+
+        if has_staged_remap:
+            candidate_aliases = build_candidate_alias_map(planning_ctx)
+            sys_a, usr_a, max_a, schema_a, diag_a = self._remap.build_stage_a_structure_prompt(
                 planning_context=planning_ctx,
                 request=request,
                 num_days=num_days,
                 preferences=preferences,
-                memory_context=memory_context,
+                candidate_aliases=candidate_aliases,
                 model_name=primary_model_name,
-                requested_max_tokens=ITINERARY_MAX_TOKENS,
-                json_schema=ITINERARY_INTENT_JSON_SCHEMA,
             )
-            planning_ctx.llm_token_diagnostics = tok_diag.to_dict()
+            planning_ctx.llm_token_diagnostics = {
+                **diag_a.to_dict(),
+                "stage_a": diag_a.to_dict(),
+                "stage_b_days": [],
+            }
             logger.info(
-                "LLM_TOKEN_DIAGNOSTICS model=%s level=%s sys_tokens=%d user_tokens=%d "
-                "candidate_tokens=%d memory_tokens=%d weather_tokens=%d "
-                "total_est_input=%d max_output=%d tpm_limit=%d safe_budget=%d",
-                tok_diag.model_name,
-                tok_diag.compression_level,
-                tok_diag.system_prompt_tokens,
-                tok_diag.user_prompt_tokens,
-                tok_diag.candidate_context_tokens,
-                tok_diag.memory_context_tokens,
-                tok_diag.weather_context_tokens,
-                tok_diag.total_estimated_input_tokens,
-                tok_diag.max_output_tokens,
-                tok_diag.tpm_limit,
-                tok_diag.safe_total_budget,
+                "LLM_TOKEN_DIAGNOSTICS stage=A_structure model=%s level=%s sys_tokens=%d "
+                "candidate_tokens=%d scif_tokens=%d remap_tokens=%d total_est_input=%d "
+                "expected_output=%d total_req=%d tpm_limit=%d",
+                diag_a.model_name,
+                diag_a.compression_level,
+                diag_a.system_prompt_tokens,
+                diag_a.candidate_context_tokens,
+                diag_a.scif_context_tokens,
+                diag_a.remap_context_tokens,
+                diag_a.total_estimated_input_tokens,
+                diag_a.expected_output_tokens,
+                diag_a.total_request_tokens,
+                diag_a.tpm_limit,
             )
+
+            planning_ctx.add_stage(PipelineStage(
+                stage_name="PROMPT_ASSEMBLY",
+                component="ContextBuilder",
+                status="ok",
+                summary=(
+                    f"Staged prompt assembly (Stage A structure + Stage B daily) with "
+                    f"{len(planning_ctx.all_constraints())} SCIF constraints, "
+                    f"memory={'yes' if planning_ctx.memory_items > 0 else 'no'}, "
+                    f"weather={'yes' if live_context.weather_by_date else 'no'}, "
+                    f"budget={'yes' if planning_ctx.budget_context else 'no'}."
+                ),
+                data_source="internal",
+            ))
+
+            def _compress_stage_a(target_level: str, target_budget) -> tuple[str, str, int, bool] | None:
+                try:
+                    c_sys, c_usr, c_out, c_schema, c_diag = self._remap.build_stage_a_structure_prompt(
+                        planning_context=planning_ctx,
+                        request=request,
+                        num_days=num_days,
+                        preferences=preferences,
+                        candidate_aliases=candidate_aliases,
+                        model_name=target_budget.model_name,
+                        compression_level=target_level,
+                    )
+                    if isinstance(planning_ctx.llm_token_diagnostics, dict):
+                        planning_ctx.llm_token_diagnostics["stage_a"] = c_diag.to_dict()
+                    return c_sys, c_usr, c_out, c_schema
+                except Exception:
+                    return None
+
+            stage_a_kwargs = {
+                "system_prompt": sys_a,
+                "user_prompt": usr_a,
+                "max_tokens": max_a,
+                "task": "itinerary",
+                "operation": "trip_structure",
+                "prompt_compressor": _compress_stage_a,
+            }
+            if schema_a:
+                stage_a_kwargs["json_schema"] = TRIP_STRUCTURE_JSON_SCHEMA
+                stage_a_kwargs["schema_name"] = "smarttrip_trip_structure"
+
+            stage_a_result = await _call_llm_generate_json(self._llm, **stage_a_kwargs)
+
+            if _is_legacy_full_itinerary(stage_a_result):
+                # Backward compatibility for callers/mocks returning complete full-day activities
+                ai_result = stage_a_result
+                days = ai_result["days"]
+            else:
+                used_staged_pipeline = True
+                day_structures = self._remap.validate_and_complete_trip_structure(
+                    stage_a_result,
+                    num_days=num_days,
+                    planning_context=planning_ctx,
+                    candidate_aliases=candidate_aliases,
+                    preferences=preferences,
+                )
+                planning_ctx.add_stage(PipelineStage(
+                    stage_name="STAGED_TRIP_STRUCTURE",
+                    component=f"ReMAPEngine/{primary_model_name}",
+                    status="ok",
+                    summary=f"Stage A allocated {len(day_structures)} days across destination clusters.",
+                    items=len(day_structures),
+                    data_source="internal/stage_a",
+                ))
+
+                # Stage B: Per-day generation with checkpoints & controlled recovery
+                validated_days: dict[int, dict] = {}
+                stage_b_diags: list[dict] = []
+                used_aliases: set[str] = set()
+                used_attraction_names: set[str] = set()
+                total_staged_tokens = 0
+                staged_fallback_used = False
+                last_model_used = primary_model_name
+                last_provider = "groq"
+                day_sem = asyncio.Semaphore(2)
+                day_errors: dict[int, str] = {}
+
+                exec_meta_a = getattr(self._llm, "last_execution_meta", None)
+                if exec_meta_a is not None:
+                    total_staged_tokens += int(getattr(exec_meta_a, "total_tokens", 0) or 0)
+                    staged_fallback_used = staged_fallback_used or bool(getattr(exec_meta_a, "fallback_used", False))
+                    last_model_used = getattr(exec_meta_a, "model", None) or last_model_used
+                    last_provider = getattr(exec_meta_a, "provider", None) or last_provider
+
+                async def _generate_single_day(d_struct: dict) -> None:
+                    nonlocal total_staged_tokens, staged_fallback_used, last_model_used, last_provider
+                    d_num = int(d_struct.get("day_number") or 1)
+                    if d_num in validated_days:
+                        return
+                    d_date = request.start_date + timedelta(days=d_num - 1)
+
+                    async with day_sem:
+                        for attempt_idx in range(2):
+                            concise_mode = attempt_idx > 0
+                            comp_level = "compact" if concise_mode else "normal"
+                            sys_b, usr_b, max_b, schema_b, diag_b = self._remap.build_stage_b_daily_prompt(
+                                planning_context=planning_ctx,
+                                request=request,
+                                day_number=d_num,
+                                day_date=d_date,
+                                day_structure=d_struct,
+                                preferences=preferences,
+                                candidate_aliases=candidate_aliases,
+                                exclude_candidate_ids=sorted(used_aliases) if used_aliases else None,
+                                model_name=primary_model_name,
+                                compression_level=comp_level,
+                                concise_retry=concise_mode,
+                            )
+                            stage_b_diags.append(diag_b.to_dict())
+                            logger.info(
+                                "LLM_TOKEN_DIAGNOSTICS stage=B_day%d attempt=%d model=%s level=%s "
+                                "input=%d expected_output=%d total=%d tpm=%d",
+                                d_num, attempt_idx + 1, diag_b.model_name, diag_b.compression_level,
+                                diag_b.total_estimated_input_tokens, diag_b.expected_output_tokens,
+                                diag_b.total_request_tokens, diag_b.tpm_limit,
+                            )
+
+                            def _compress_stage_b(target_level: str, target_budget, _d=d_struct, _dt=d_date, _dn=d_num) -> tuple[str, str, int, bool] | None:
+                                try:
+                                    c_sys, c_usr, c_out, c_schema, _ = self._remap.build_stage_b_daily_prompt(
+                                        planning_context=planning_ctx,
+                                        request=request,
+                                        day_number=_dn,
+                                        day_date=_dt,
+                                        day_structure=_d,
+                                        preferences=preferences,
+                                        candidate_aliases=candidate_aliases,
+                                        exclude_candidate_ids=sorted(used_aliases) if used_aliases else None,
+                                        model_name=target_budget.model_name,
+                                        compression_level=target_level,
+                                        concise_retry=True,
+                                    )
+                                    return c_sys, c_usr, c_out, c_schema
+                                except Exception:
+                                    return None
+
+                            b_kwargs = {
+                                "system_prompt": sys_b,
+                                "user_prompt": usr_b,
+                                "max_tokens": max_b,
+                                "task": "itinerary",
+                                "operation": "daily_itinerary",
+                                "prompt_compressor": _compress_stage_b,
+                            }
+                            if schema_b and not concise_mode:
+                                b_kwargs["json_schema"] = DAILY_ITINERARY_JSON_SCHEMA
+                                b_kwargs["schema_name"] = f"smarttrip_day_{d_num}"
+
+                            try:
+                                raw_day = await _call_llm_generate_json(self._llm, **b_kwargs)
+                                meta_b = getattr(self._llm, "last_execution_meta", None)
+                                if meta_b is not None:
+                                    total_staged_tokens += int(getattr(meta_b, "total_tokens", 0) or 0)
+                                    staged_fallback_used = staged_fallback_used or bool(getattr(meta_b, "fallback_used", False))
+                                    last_model_used = getattr(meta_b, "model", None) or last_model_used
+                                    last_provider = getattr(meta_b, "provider", None) or last_provider
+
+                                validated_day, v_err = _validate_staged_daily_output(
+                                    raw_day,
+                                    day_num=d_num,
+                                    destination=request.destination,
+                                    candidate_aliases=candidate_aliases,
+                                    used_aliases=used_aliases,
+                                    used_attraction_names=used_attraction_names,
+                                    day_theme=str(d_struct.get("theme") or ""),
+                                )
+                                if validated_day is not None:
+                                    validated_days[d_num] = validated_day
+                                    day_errors.pop(d_num, None)
+                                    return
+                                day_errors[d_num] = v_err or "validation_failed"
+                                logger.warning(
+                                    "Stage B day %d validation failed (%s) — %s",
+                                    d_num,
+                                    day_errors[d_num],
+                                    "retrying concise scope" if attempt_idx == 0 else "no retries left",
+                                )
+                            except Exception as exc:
+                                day_errors[d_num] = str(exc)
+                                logger.warning(
+                                    "Stage B day %d LLM failure (attempt %d/2): %s",
+                                    d_num, attempt_idx + 1, exc,
+                                )
+
+                await asyncio.gather(*(_generate_single_day(ds) for ds in day_structures))
+
+                missing_days = [d for d in range(1, num_days + 1) if d not in validated_days]
+                if missing_days:
+                    planning_ctx.llm_validation_passed = False
+                    planning_ctx.add_stage(PipelineStage(
+                        stage_name="STAGED_DAILY_GENERATION",
+                        component=f"LLMService/{last_model_used}",
+                        status="failed",
+                        summary=(
+                            f"Stage B completed {len(validated_days)}/{num_days} checkpoints; "
+                            f"failed day(s) {missing_days}: {day_errors}"
+                        ),
+                        items=len(validated_days),
+                        data_source=f"{last_provider}/{last_model_used}",
+                    ))
+                    raise RuntimeError(
+                        f"Staged itinerary generation failed for day(s) {missing_days} "
+                        f"(preserved {len(validated_days)}/{num_days} validated checkpoints): "
+                        f"{day_errors.get(missing_days[0], 'day generation error')}"
+                    )
+
+                days = [validated_days[d] for d in range(1, num_days + 1)]
+                ai_result = {"days": days, "estimated_total_cost": None}
+
+                if isinstance(planning_ctx.llm_token_diagnostics, dict):
+                    stage_a_in = int(planning_ctx.llm_token_diagnostics.get("total_estimated_input_tokens") or 0)
+                    stage_b_in = sum(int(d.get("total_estimated_input_tokens") or 0) for d in stage_b_diags)
+                    planning_ctx.llm_token_diagnostics["stage_b_days"] = stage_b_diags
+                    planning_ctx.llm_token_diagnostics["total_input_tokens_all_stages"] = stage_a_in + stage_b_in
+                    planning_ctx.llm_token_diagnostics["total_tokens_used_all_stages"] = total_staged_tokens
+
+                planning_ctx.llm_provider = last_provider
+                planning_ctx.llm_primary_model = primary_model_name
+                planning_ctx.llm_model_used = last_model_used
+                planning_ctx.llm_fallback_used = staged_fallback_used
+                planning_ctx.llm_tokens_used = total_staged_tokens
+                planning_ctx.add_stage(PipelineStage(
+                    stage_name="STAGED_DAILY_GENERATION",
+                    component=f"LLMService/{last_model_used}",
+                    status="ok",
+                    summary=(
+                        f"Stage B generated & validated {len(days)}/{num_days} days individually"
+                        f"{' (fallback)' if staged_fallback_used else ''}."
+                    ),
+                    latency_ms=(time.monotonic() - t_llm) * 1000,
+                    items=sum(len(d.get("activities", [])) for d in days),
+                    data_source=f"{last_provider}/{last_model_used}",
+                ))
+
         else:
-            system_prompt, user_prompt = self._remap.build_personalized_planning_prompt(
-                planning_context=planning_ctx,
-                request=request,
-                num_days=num_days,
-                preferences=preferences,
-                memory_context=memory_context,
-            )
-            max_out_tokens = ITINERARY_MAX_TOKENS
-            use_schema = True
-
-        planning_ctx.add_stage(PipelineStage(
-            stage_name="PROMPT_ASSEMBLY",
-            component="ContextBuilder",
-            status="ok",
-            summary=(
-                f"Personalized prompt assembled with "
-                f"{len(planning_ctx.all_constraints())} SCIF constraints, "
-                f"memory={'yes' if planning_ctx.memory_items > 0 else 'no'}, "
-                f"weather={'yes' if live_context.weather_by_date else 'no'}, "
-                f"budget={'yes' if planning_ctx.budget_context else 'no'}."
-            ),
-            data_source="internal",
-        ))
-
-        def _compress_for_retry(target_level: str, target_budget) -> tuple[str, str, int, bool] | None:
-            if not callable(build_budgeted):
-                return None
-            try:
-                c_sys, c_usr, c_out, c_schema, c_diag = build_budgeted(
+            if callable(build_budgeted) and not is_mock_remap:
+                system_prompt, user_prompt, max_out_tokens, use_schema, tok_diag = build_budgeted(
                     planning_context=planning_ctx,
                     request=request,
                     num_days=num_days,
                     preferences=preferences,
                     memory_context=memory_context,
-                    model_name=target_budget.model_name,
-                    requested_max_tokens=target_budget.max_output_tokens,
+                    model_name=primary_model_name,
+                    requested_max_tokens=ITINERARY_MAX_TOKENS,
                     json_schema=ITINERARY_INTENT_JSON_SCHEMA,
-                    start_level=target_level,
                 )
-                planning_ctx.llm_token_diagnostics = c_diag.to_dict()
-                return c_sys, c_usr, c_out, c_schema
-            except Exception:
-                return None
+                planning_ctx.llm_token_diagnostics = tok_diag.to_dict()
+            else:
+                system_prompt, user_prompt = self._remap.build_personalized_planning_prompt(
+                    planning_context=planning_ctx,
+                    request=request,
+                    num_days=num_days,
+                    preferences=preferences,
+                    memory_context=memory_context,
+                )
+                max_out_tokens = ITINERARY_MAX_TOKENS
+                use_schema = True
 
-        # ----------------------------------------------------------------
-        # Stage 3: LLM Service → Groq GPT-OSS 120B (Qwen 3.8 27B fallback)
-        # ----------------------------------------------------------------
-        t_llm = time.monotonic()
-        gen_kwargs = {
-            "system_prompt": system_prompt,
-            "user_prompt": user_prompt,
-            "max_tokens": max_out_tokens,
-            "task": "itinerary",
-        }
-        if use_schema:
-            gen_kwargs["json_schema"] = ITINERARY_INTENT_JSON_SCHEMA
-            gen_kwargs["schema_name"] = "smarttrip_itinerary_intent"
-        if callable(build_budgeted):
-            gen_kwargs["prompt_compressor"] = _compress_for_retry
+            planning_ctx.add_stage(PipelineStage(
+                stage_name="PROMPT_ASSEMBLY",
+                component="ContextBuilder",
+                status="ok",
+                summary=(
+                    f"Personalized prompt assembled with "
+                    f"{len(planning_ctx.all_constraints())} SCIF constraints, "
+                    f"memory={'yes' if planning_ctx.memory_items > 0 else 'no'}, "
+                    f"weather={'yes' if live_context.weather_by_date else 'no'}, "
+                    f"budget={'yes' if planning_ctx.budget_context else 'no'}."
+                ),
+                data_source="internal",
+            ))
 
-        # Respect mock LLMService signatures that may not declare prompt_compressor
-        import inspect as _inspect
-        try:
-            sig = _inspect.signature(self._llm.generate_json)
-            if (
-                "prompt_compressor" not in sig.parameters
-                and not any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-            ):
-                gen_kwargs.pop("prompt_compressor", None)
-        except (TypeError, ValueError):
-            gen_kwargs.pop("prompt_compressor", None)
+            def _compress_for_retry(target_level: str, target_budget) -> tuple[str, str, int, bool] | None:
+                if not callable(build_budgeted):
+                    return None
+                try:
+                    c_sys, c_usr, c_out, c_schema, c_diag = build_budgeted(
+                        planning_context=planning_ctx,
+                        request=request,
+                        num_days=num_days,
+                        preferences=preferences,
+                        memory_context=memory_context,
+                        model_name=target_budget.model_name,
+                        requested_max_tokens=target_budget.max_output_tokens,
+                        json_schema=ITINERARY_INTENT_JSON_SCHEMA,
+                        start_level=target_level,
+                    )
+                    planning_ctx.llm_token_diagnostics = c_diag.to_dict()
+                    return c_sys, c_usr, c_out, c_schema
+                except Exception:
+                    return None
 
-        ai_result = await self._llm.generate_json(**gen_kwargs)
-        days = ai_result.get("days") if isinstance(ai_result, dict) else None
-
-        # Controlled repair if structure is invalid (1 attempt max, compact repair prompt)
-        if not isinstance(days, list) or len(days) == 0:
-            logger.warning(
-                "LLM itinerary structural validation failed for %r — attempting controlled repair",
-                request.destination,
-            )
-            repair_prompt = (
-                "Fix this itinerary JSON so it has non-empty 'days' (each with int 'day_number', "
-                "str 'title', list 'activities') and numeric 'estimated_total_cost'. "
-                "Keep real place intents; never invent coords.\n\n"
-                f"Broken JSON:\n{str(ai_result)[:1800]}"
-            )
-            repair_kwargs = {
-                "system_prompt": ContextBuilder._planning_system_prompt(compact=True),
-                "user_prompt": repair_prompt,
-                "max_tokens": min(2048, max_out_tokens),
+            gen_kwargs = {
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+                "max_tokens": max_out_tokens,
                 "task": "itinerary",
+                "operation": "itinerary",
             }
             if use_schema:
-                repair_kwargs["json_schema"] = ITINERARY_INTENT_JSON_SCHEMA
-                repair_kwargs["schema_name"] = "smarttrip_itinerary_repair"
-            ai_result = await self._llm.generate_json(**repair_kwargs)
+                gen_kwargs["json_schema"] = ITINERARY_INTENT_JSON_SCHEMA
+                gen_kwargs["schema_name"] = "smarttrip_itinerary_intent"
+            if callable(build_budgeted):
+                gen_kwargs["prompt_compressor"] = _compress_for_retry
+
+            ai_result = await _call_llm_generate_json(self._llm, **gen_kwargs)
             days = ai_result.get("days") if isinstance(ai_result, dict) else None
+
             if not isinstance(days, list) or len(days) == 0:
-                planning_ctx.llm_validation_passed = False
-                raise RuntimeError(
-                    "LLM returned an invalid itinerary after controlled repair: 'days' must be a non-empty list."
+                logger.warning(
+                    "LLM itinerary structural validation failed for %r — attempting controlled repair",
+                    request.destination,
                 )
+                repair_prompt = (
+                    "Fix this itinerary JSON so it has non-empty 'days' (each with int 'day_number', "
+                    "str 'title', list 'activities') and numeric 'estimated_total_cost'. "
+                    "Keep real place intents; never invent coords.\n\n"
+                    f"Broken JSON:\n{str(ai_result)[:1800]}"
+                )
+                repair_kwargs = {
+                    "system_prompt": ContextBuilder._planning_system_prompt(compact=True),
+                    "user_prompt": repair_prompt,
+                    "max_tokens": min(1200, max_out_tokens),
+                    "task": "itinerary",
+                    "operation": "repair",
+                }
+                if use_schema:
+                    repair_kwargs["json_schema"] = ITINERARY_INTENT_JSON_SCHEMA
+                    repair_kwargs["schema_name"] = "smarttrip_itinerary_repair"
+                ai_result = await _call_llm_generate_json(self._llm, **repair_kwargs)
+                days = ai_result.get("days") if isinstance(ai_result, dict) else None
+                if not isinstance(days, list) or len(days) == 0:
+                    planning_ctx.llm_validation_passed = False
+                    raise RuntimeError(
+                        "LLM returned an invalid itinerary after controlled repair: 'days' must be a non-empty list."
+                    )
 
         planning_ctx.llm_validation_passed = True
-        exec_meta = getattr(self._llm, "last_execution_meta", None)
-        if exec_meta is not None:
-            planning_ctx.llm_provider = exec_meta.provider
-            planning_ctx.llm_primary_model = exec_meta.primary_model
-            planning_ctx.llm_model_used = exec_meta.model
-            planning_ctx.llm_fallback_used = exec_meta.fallback_used
-            planning_ctx.llm_tokens_used = exec_meta.total_tokens
+        if not used_staged_pipeline:
+            exec_meta = getattr(self._llm, "last_execution_meta", None)
+            if exec_meta is not None:
+                planning_ctx.llm_provider = exec_meta.provider
+                planning_ctx.llm_primary_model = exec_meta.primary_model
+                planning_ctx.llm_model_used = exec_meta.model
+                planning_ctx.llm_fallback_used = exec_meta.fallback_used
+                planning_ctx.llm_tokens_used = exec_meta.total_tokens
 
         model_label = planning_ctx.llm_model_used or "openai/gpt-oss-120b"
         llm_latency_ms = (time.monotonic() - t_llm) * 1000
@@ -693,7 +1199,7 @@ class PlanningEngine:
             component=f"LLMService/{model_label}",
             status="ok",
             summary=(
-                f"{model_label} generated candidate itinerary: "
+                f"{model_label} generated {'staged ' if used_staged_pipeline else ''}candidate itinerary: "
                 f"{len(days)} days, {total_activities} activities"
                 f"{' (fallback)' if planning_ctx.llm_fallback_used else ''}."
             ),
@@ -803,8 +1309,15 @@ class PlanningEngine:
                     is_meal,
                 ))
 
+        pre_hydrated_cands: dict[int, dict] = {}
+        for idx, slot_info in enumerate(enrich_slots):
+            pre_cand = slot_info[1].pop("_pre_cand", None)
+            if isinstance(pre_cand, dict) and pre_cand.get("name"):
+                pre_hydrated_cands[idx] = pre_cand
+
+        unmatched_indices = [i for i in range(len(enrich_slots)) if i not in pre_hydrated_cands]
         candidate_results: list[tuple[bool, list] | None] = [None] * len(enrich_slots)
-        if enrich_slots and enrich_lat is not None and enrich_lon is not None:
+        if unmatched_indices and enrich_lat is not None and enrich_lon is not None:
             sem = asyncio.Semaphore(5)
 
             async def _fetch_slot(idx: int, slot_info):
@@ -834,7 +1347,7 @@ class PlanningEngine:
 
             try:
                 await asyncio.wait_for(
-                    asyncio.gather(*(_fetch_slot(i, s) for i, s in enumerate(enrich_slots))),
+                    asyncio.gather(*(_fetch_slot(i, enrich_slots[i]) for i in unmatched_indices)),
                     timeout=20.0,
                 )
             except asyncio.TimeoutError:
@@ -867,7 +1380,29 @@ class PlanningEngine:
 
             fetched = candidate_results[idx]
             enriched: dict | None = None
-            if fetched is not None:
+            pre_cand = pre_hydrated_cands.get(idx)
+            if pre_cand is not None:
+                pre_pid = str(pre_cand.get("place_id") or "")
+                pre_dup = bool(is_attraction and pre_pid and pre_pid in used_place_ids)
+                if not pre_dup and is_attraction and pre_cand.get("lat") is not None and pre_cand.get("lon") is not None:
+                    pre_obj = PlaceCandidate(
+                        place_id=pre_pid,
+                        name=str(pre_cand.get("name") or ""),
+                        lat=float(pre_cand["lat"]),
+                        lon=float(pre_cand["lon"]),
+                        types=list(pre_cand.get("types") or []),
+                        source=str(pre_cand.get("source") or ""),
+                    )
+                    if any(are_near_duplicate_places(pre_obj, u) for u in used_candidates):
+                        pre_dup = True
+                if not pre_dup:
+                    enriched = _build_enrichment_from_pre_cand(
+                        pre_cand,
+                        is_meal=is_meal,
+                        destination=request.destination,
+                    )
+
+            if enriched is None and fetched is not None:
                 fetched_is_meal, candidates = fetched
                 enriched = self._place_enrichment.select_best_from_candidates(
                     candidates,

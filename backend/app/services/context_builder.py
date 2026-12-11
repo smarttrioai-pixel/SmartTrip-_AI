@@ -31,6 +31,7 @@ from app.core.token_budget import (
     estimate_messages_tokens,
     estimate_tokens,
     get_budget_for_model,
+    get_budget_for_operation,
 )
 from app.models.user import UserPreferences
 from app.schemas.trip import GenerateItineraryRequest
@@ -104,6 +105,139 @@ ITINERARY_INTENT_JSON_SCHEMA: dict = {
     "required": ["days", "estimated_total_cost"],
     "additionalProperties": False,
 }
+
+# Stage A: Compact trip structure & cluster allocation schema (no lengthy descriptions)
+TRIP_STRUCTURE_JSON_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "days": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "day_number": {"type": "integer"},
+                    "theme": {"type": "string"},
+                    "cluster_id": {"type": "string"},
+                    "attraction_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "meal_focus": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                },
+                "required": ["day_number", "theme", "cluster_id", "attraction_ids", "meal_focus"],
+                "additionalProperties": False,
+            },
+        },
+        "estimated_total_cost": {"type": "number"},
+    },
+    "required": ["days", "estimated_total_cost"],
+    "additionalProperties": False,
+}
+
+# Stage B: Compact single-day itinerary JSON schema (backend enriches full metadata)
+DAILY_ITINERARY_JSON_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "day_number": {"type": "integer"},
+        "title": {"type": "string"},
+        "activities": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "category": {
+                        "type": "string",
+                        "enum": [
+                            "sights",
+                            "culture",
+                            "nature",
+                            "shopping",
+                            "adventure",
+                            "meal",
+                            "transport",
+                            "rest",
+                        ],
+                    },
+                    "meal_type": {"type": ["string", "null"]},
+                    "start_time": {"type": "string"},
+                    "end_time": {"type": "string"},
+                    "description": {"type": "string"},
+                    "candidate_id": {"type": "string"},
+                },
+                "required": [
+                    "name",
+                    "category",
+                    "meal_type",
+                    "start_time",
+                    "end_time",
+                    "description",
+                    "candidate_id",
+                ],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["day_number", "title", "activities"],
+    "additionalProperties": False,
+}
+
+
+def build_candidate_alias_map(ctx: CognitivePlanningContext) -> dict[str, Any]:
+    """
+    Create short deterministic aliases ('A1', 'A2'... / 'R1', 'R2'...) mapped back
+    to the verified candidate dicts so staged prompts stay compact while preserving
+    100% of backend provenance, coordinates, photos, and metadata.
+    """
+    attractions = [
+        dict(a) for a in (getattr(ctx, "candidate_attractions", None) or [])
+        if isinstance(a, dict) and a.get("name")
+    ]
+    restaurants = [
+        dict(r) for r in (getattr(ctx, "candidate_restaurants", None) or [])
+        if isinstance(r, dict) and r.get("name")
+    ]
+
+    by_alias: dict[str, dict[str, Any]] = {}
+    by_place_id: dict[str, dict[str, Any]] = {}
+    alias_for_pid: dict[str, str] = {}
+    attr_aliases: list[tuple[str, dict[str, Any]]] = []
+    rest_aliases: list[tuple[str, dict[str, Any]]] = []
+
+    for idx, cand in enumerate(attractions, 1):
+        alias = f"A{idx}"
+        cand_copy = dict(cand)
+        cand_copy["_alias"] = alias
+        cand_copy["_is_meal"] = False
+        by_alias[alias] = cand_copy
+        attr_aliases.append((alias, cand_copy))
+        pid = str(cand.get("place_id") or "")
+        if pid:
+            by_place_id[pid] = cand_copy
+            alias_for_pid[pid] = alias
+
+    for idx, cand in enumerate(restaurants, 1):
+        alias = f"R{idx}"
+        cand_copy = dict(cand)
+        cand_copy["_alias"] = alias
+        cand_copy["_is_meal"] = True
+        by_alias[alias] = cand_copy
+        rest_aliases.append((alias, cand_copy))
+        pid = str(cand.get("place_id") or "")
+        if pid:
+            by_place_id[pid] = cand_copy
+            alias_for_pid[pid] = alias
+
+    return {
+        "by_alias": by_alias,
+        "by_place_id": by_place_id,
+        "alias_for_pid": alias_for_pid,
+        "attractions": attr_aliases,
+        "restaurants": rest_aliases,
+    }
 
 
 class ContextBuilder:
@@ -665,3 +799,234 @@ class ContextBuilder:
 
         lines.append("=== END LIVE CONDITIONS ===")
         return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # Staged Generation Prompts (Stage A: Structure, Stage B: Per-Day)
+    # ------------------------------------------------------------------
+
+    def build_trip_structure_prompt(
+        self,
+        planning_context: CognitivePlanningContext,
+        request: GenerateItineraryRequest,
+        num_days: int,
+        preferences: UserPreferences,
+        candidate_aliases: dict[str, Any],
+        *,
+        model_name: str = "openai/gpt-oss-120b",
+        compression_level: str = "normal",
+    ) -> tuple[str, str, int, bool, TokenDiagnostics]:
+        """Stage A prompt: allocate disjoint VERIFIED CANDIDATE PLACES across days."""
+        budget = get_budget_for_operation(model_name, "trip_structure")
+        sys_p = (
+            "You are SmartTrip AI's Stage-A Trip Architect. Output ONLY valid JSON matching "
+            "{days:[{day_number,theme,cluster_id,attraction_ids,meal_focus}],estimated_total_cost}.\n"
+            "Rules: Allocate 3-5 unique attraction candidate IDs from VERIFIED CANDIDATE PLACES "
+            "per full day grouped by GEO CLUSTERS. Never repeat attraction_ids across days. "
+            "No descriptions or invented places."
+        )
+
+        attrs: list[tuple[str, dict[str, Any]]] = list(candidate_aliases.get("attractions") or [])
+        cap = 16 if compression_level == "minimal" else (22 if compression_level == "compact" else 28)
+        # Preserve diversity & iconic first (already ranked)
+        pool_lines: list[str] = ["=== VERIFIED CANDIDATE PLACES (IDs for attraction_ids) ==="]
+        for alias, p in attrs[:cap]:
+            tier = str(p.get("tourism_tier") or "major")
+            cat = str(p.get("category") or "sights")
+            prov = str(p.get("source") or "google")
+            pool_lines.append(f"{alias}: {p['name']} [{cat}|{tier}|{prov}]")
+
+        clusters = getattr(planning_context, "geo_clusters", None) or []
+        cl_lines: list[str] = []
+        alias_for_pid = candidate_aliases.get("alias_for_pid") or {}
+        if clusters:
+            cl_lines.append("=== GEO CLUSTERS ===")
+            for cl in clusters[:6]:
+                if not isinstance(cl, dict):
+                    continue
+                pids = [alias_for_pid.get(pid, pid) for pid in (cl.get("place_ids") or [])[:5]]
+                names = cl.get("places") or []
+                preview = ", ".join(pids or names[:5])
+                if preview:
+                    cl_lines.append(f"{cl.get('cluster_id', 'cluster')}: {preview}")
+
+        scif_bits: list[str] = []
+        if planning_context.budget_context:
+            bc = planning_context.budget_context
+            scif_bits.append(f"Budget: {bc.currency} {bc.total_budget:.0f} ({bc.tier}, {bc.daily_budget:.0f}/day)")
+        if request.interests:
+            scif_bits.append(f"Interests: {', '.join(request.interests[:6])}")
+        if getattr(preferences, "disliked_categories", None):
+            scif_bits.append(f"Avoid: {', '.join(preferences.disliked_categories[:4])}")
+        if planning_context.memory_summary and compression_level != "minimal":
+            scif_bits.append(f"Memory: {re.sub(r'\\s+', ' ', planning_context.memory_summary)[:160]}")
+
+        sections = [
+            f"Destination: {request.destination} | Days: {num_days} ({request.start_date} to {request.end_date}) | Style: {request.travel_style} | Transport: {request.transport or 'any'}",
+            *scif_bits,
+            *cl_lines,
+            *pool_lines,
+        ]
+        usr_p = "\n".join(s for s in sections if s)
+        use_schema = budget.supports_json_schema and compression_level != "minimal"
+        schema_arg = TRIP_STRUCTURE_JSON_SCHEMA if use_schema else None
+        est_in = estimate_messages_tokens(sys_p, usr_p, json_schema=schema_arg)
+        max_out = compute_safe_max_output_tokens(budget, est_in, budget.max_output_tokens)
+        cand_tok = estimate_tokens("\n".join(pool_lines))
+        scif_tok = estimate_tokens("\n".join(scif_bits))
+
+        diag = TokenDiagnostics(
+            model_name=budget.model_name,
+            operation="trip_structure",
+            system_prompt_tokens=estimate_tokens(sys_p),
+            user_prompt_tokens=estimate_tokens(usr_p),
+            candidate_context_tokens=cand_tok,
+            scif_context_tokens=scif_tok,
+            remap_context_tokens=estimate_tokens("\n".join(cl_lines)),
+            memory_context_tokens=estimate_tokens(planning_context.memory_summary[:160]) if planning_context.memory_summary else 0,
+            weather_context_tokens=0,
+            total_estimated_input_tokens=est_in,
+            expected_output_tokens=min(max_out, max(220, num_days * 75)),
+            max_output_tokens=max_out,
+            total_request_tokens=est_in + max_out,
+            compression_level=compression_level,
+            tpm_limit=budget.tpm_limit,
+            safe_total_budget=budget.safe_total_budget,
+        )
+        return sys_p, usr_p, max_out, use_schema, diag
+
+    def build_daily_planning_prompt(
+        self,
+        planning_context: CognitivePlanningContext,
+        request: GenerateItineraryRequest,
+        day_number: int,
+        day_date,
+        day_structure: dict[str, Any],
+        preferences: UserPreferences,
+        candidate_aliases: dict[str, Any],
+        *,
+        exclude_candidate_ids: set[str] | None = None,
+        model_name: str = "openai/gpt-oss-120b",
+        compression_level: str = "normal",
+        concise_retry: bool = False,
+    ) -> tuple[str, str, int, bool, TokenDiagnostics]:
+        """
+        Stage B prompt: generates ONE compact validated day using ONLY that day's
+        allocated attractions + backup attractions + meals from VERIFIED CANDIDATE PLACES.
+        """
+        budget = get_budget_for_operation(model_name, "daily_itinerary")
+        max_acts = 6 if concise_retry else 8
+        sys_p = (
+            "You are SmartTrip AI's Daily Planner. Output ONLY valid JSON matching "
+            "{day_number,title,activities:[{name,category,meal_type,start_time,end_time,description,candidate_id}]}.\n"
+            f"Rules: Plan Day {day_number} ONLY (up to {max_acts} items total: 3-5 attractions from "
+            "VERIFIED CANDIDATE PLACES + breakfast, lunch, dinner category='meal'). "
+            "Use exact candidate_id from list below; set start_time/end_time in 24h HH:MM chronological order; "
+            "keep each description 1 concise factual sentence (<=14 words); NEVER invent places or coordinates; "
+            f"transport='{request.transport or 'any'}' (no airport transfer unless 'flight')."
+        )
+
+        by_alias: dict[str, dict[str, Any]] = candidate_aliases.get("by_alias") or {}
+        by_pid: dict[str, dict[str, Any]] = candidate_aliases.get("by_place_id") or {}
+        all_attrs: list[tuple[str, dict[str, Any]]] = list(candidate_aliases.get("attractions") or [])
+        all_rests: list[tuple[str, dict[str, Any]]] = list(candidate_aliases.get("restaurants") or [])
+        excluded = exclude_candidate_ids or set()
+
+        assigned_aliases: list[str] = []
+        for raw_id in (day_structure.get("attraction_ids") or []):
+            if raw_id in by_alias:
+                assigned_aliases.append(raw_id)
+            elif raw_id in by_pid:
+                assigned_aliases.append(str(by_pid[raw_id]["_alias"]))
+
+        # Include assigned attractions + up to 2 unused backups
+        day_attr_pairs: list[tuple[str, dict[str, Any]]] = [
+            (al, by_alias[al]) for al in assigned_aliases if al in by_alias
+        ]
+        backups_needed = 0 if concise_retry else 2
+        for al, cand in all_attrs:
+            if backups_needed <= 0:
+                break
+            pid = str(cand.get("place_id") or "")
+            if al not in assigned_aliases and al not in excluded and pid not in excluded:
+                day_attr_pairs.append((al, cand))
+                backups_needed -= 1
+
+        rest_cap = 3 if concise_retry or compression_level == "minimal" else 6
+        day_rest_pairs = [
+            (al, r) for al, r in all_rests
+            if al not in excluded and str(r.get("place_id") or "") not in excluded
+        ][:rest_cap]
+        if not day_rest_pairs:
+            day_rest_pairs = all_rests[:rest_cap]
+
+        cand_lines: list[str] = ["=== VERIFIED CANDIDATE PLACES (pick using candidate_id) ==="]
+        for al, p in day_attr_pairs:
+            cat = str(p.get("category") or "sights")
+            prov = str(p.get("source") or "google")
+            ver = "verified" if (p.get("verification") or {}).get("identity_verified", prov == "google") else "loc_match"
+            tier = str(p.get("tourism_tier") or "major")
+            hrs = self._compact_hours_hint(p.get("opening_hours")) if not concise_retry else ""
+            hrs_bit = f" | {hrs}" if hrs else ""
+            cand_lines.append(f"{al}: {p['name']} [{cat}|{tier}|{ver}]{hrs_bit}")
+        for al, r in day_rest_pairs:
+            prov = str(r.get("source") or "google")
+            ver = "verified" if (r.get("verification") or {}).get("identity_verified", prov == "google") else "loc_match"
+            cand_lines.append(f"{al}: {r['name']} [meal|{ver}]")
+
+        # Day-specific weather ONLY if available (omit completely if unavailable)
+        w_line = ""
+        live = planning_context.live_context
+        snap = live.weather_by_date.get(day_date) if live else None
+        if snap is not None and snap.status == "available":
+            t_s = f" {snap.temperature_min:.0f}-{snap.temperature_max:.0f}C" if snap.temperature_max is not None and snap.temperature_min is not None else ""
+            r_s = f" rain:{int(snap.rain_probability * 100)}%" if snap.rain_probability is not None else ""
+            w_line = f"Weather ({day_date.strftime('%b %d')}): {snap.condition}{t_s}{r_s}"
+
+        scif_lines: list[str] = []
+        if planning_context.budget_context:
+            bc = planning_context.budget_context
+            scif_lines.append(f"Daily budget: ~{bc.currency} {bc.daily_budget:.0f} ({bc.tier})")
+        eff_food = getattr(request, "food_preference", None) or preferences.food_preference
+        if eff_food and eff_food != "no_preference":
+            scif_lines.append(f"Food: {eff_food}")
+        if getattr(preferences, "disliked_categories", None):
+            scif_lines.append(f"Avoid: {', '.join(preferences.disliked_categories[:4])}")
+        if planning_context.memory_summary and compression_level != "minimal" and not concise_retry:
+            scif_lines.append(f"Prefs: {re.sub(r'\\s+', ' ', planning_context.memory_summary)[:140]}")
+
+        theme = str(day_structure.get("theme") or f"Exploring {request.destination}")
+        user_parts = [
+            f"Destination: {request.destination} | Day {day_number} ({day_date.isoformat()}) | Theme: {theme} | Interests: {', '.join(request.interests[:5]) or 'sightseeing'}",
+            *([w_line] if w_line else []),
+            *scif_lines,
+            *cand_lines,
+        ]
+        if concise_retry:
+            user_parts.append("IMPORTANT: Keep output ultra-concise (5-6 items max, <=10 word descriptions).")
+
+        usr_p = "\n".join(user_parts)
+        use_schema = budget.supports_json_schema and compression_level != "minimal" and not concise_retry
+        schema_arg = DAILY_ITINERARY_JSON_SCHEMA if use_schema else None
+        est_in = estimate_messages_tokens(sys_p, usr_p, json_schema=schema_arg)
+        desired_out = 1050 if concise_retry else budget.max_output_tokens
+        max_out = compute_safe_max_output_tokens(budget, est_in, desired_out)
+
+        diag = TokenDiagnostics(
+            model_name=budget.model_name,
+            operation="daily_itinerary",
+            system_prompt_tokens=estimate_tokens(sys_p),
+            user_prompt_tokens=estimate_tokens(usr_p),
+            candidate_context_tokens=estimate_tokens("\n".join(cand_lines)),
+            scif_context_tokens=estimate_tokens("\n".join(scif_lines)),
+            remap_context_tokens=estimate_tokens(theme),
+            memory_context_tokens=estimate_tokens(planning_context.memory_summary[:140]) if planning_context.memory_summary else 0,
+            weather_context_tokens=estimate_tokens(w_line),
+            total_estimated_input_tokens=est_in,
+            expected_output_tokens=min(max_out, 550 if concise_retry else 680),
+            max_output_tokens=max_out,
+            total_request_tokens=est_in + max_out,
+            compression_level="minimal" if concise_retry else compression_level,
+            tpm_limit=budget.tpm_limit,
+            safe_total_budget=budget.safe_total_budget,
+        )
+        return sys_p, usr_p, max_out, use_schema, diag

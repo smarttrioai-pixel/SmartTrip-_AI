@@ -53,6 +53,18 @@ _DEFAULT_MODEL_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
+# Per-operation output limits (separate from model context window & TPM limits)
+OPERATION_OUTPUT_LIMITS: dict[str, tuple[int, int]] = {
+    # operation_name: (default_max_output_tokens, min_output_tokens)
+    "trip_structure": (900, 450),
+    "daily_itinerary": (1400, 700),
+    "itinerary": (3200, 1100),
+    "chat": (1024, 300),
+    "diary": (1536, 400),
+    "repair": (1200, 600),
+}
+
+
 def estimate_tokens(text: str | None) -> int:
     """
     Fast deterministic token estimator (no network or heavy tokenizer required).
@@ -165,6 +177,42 @@ def get_budget_for_model(
     )
 
 
+def get_budget_for_operation(
+    model_name: str,
+    operation: str = "itinerary",
+    *,
+    safety_ratio: float | None = None,
+) -> ModelTokenBudget:
+    """Resolve operation-scoped ModelTokenBudget (e.g. 'trip_structure', 'daily_itinerary')."""
+    base = get_budget_for_model(model_name, safety_ratio=safety_ratio)
+    op_default, op_min = OPERATION_OUTPUT_LIMITS.get(
+        (operation or "itinerary").lower(),
+        (base.max_output_tokens, base.min_output_tokens),
+    )
+    try:
+        from app.core.config import get_settings
+
+        settings = get_settings()
+        if operation == "trip_structure":
+            op_default = int(getattr(settings, "GROQ_STRUCTURE_MAX_TOKENS", op_default))
+        elif operation == "daily_itinerary":
+            op_default = int(getattr(settings, "GROQ_DAILY_MAX_TOKENS", op_default))
+    except Exception:
+        pass
+
+    op_max_out = max(op_min, min(op_default, base.safe_total_budget - 600))
+    op_max_in = min(base.max_input_tokens, max(500, base.safe_total_budget - op_max_out))
+    return ModelTokenBudget(
+        model_name=base.model_name,
+        tpm_limit=base.tpm_limit,
+        safe_total_budget=base.safe_total_budget,
+        max_input_tokens=op_max_in,
+        max_output_tokens=op_max_out,
+        min_output_tokens=op_min,
+        supports_json_schema=base.supports_json_schema,
+    )
+
+
 def compute_safe_max_output_tokens(
     budget: ModelTokenBudget,
     estimated_input_tokens: int,
@@ -182,13 +230,18 @@ def compute_safe_max_output_tokens(
 @dataclass
 class TokenDiagnostics:
     model_name: str
+    operation: str = "itinerary"
     system_prompt_tokens: int = 0
     user_prompt_tokens: int = 0
     candidate_context_tokens: int = 0
+    scif_context_tokens: int = 0
+    remap_context_tokens: int = 0
     memory_context_tokens: int = 0
     weather_context_tokens: int = 0
     total_estimated_input_tokens: int = 0
+    expected_output_tokens: int = 0
     max_output_tokens: int = 0
+    total_request_tokens: int = 0
     compression_level: str = "normal"
     tpm_limit: int = 0
     safe_total_budget: int = 0

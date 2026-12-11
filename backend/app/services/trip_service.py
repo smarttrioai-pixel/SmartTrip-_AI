@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from app.cognitive.adaptive_learning_engine import AdaptiveLearningEngine
 from app.cognitive.planning_engine import PlanningEngine
+from app.core.config import get_settings
 from app.repositories.trip_repository import TripRepository
 from app.schemas.trip import GenerateItineraryRequest, TripResponse
 
@@ -34,26 +35,43 @@ class TripPlannerService:
         self._adaptive_learning = adaptive_learning_engine
 
     async def generate_itinerary(self, user_id: str, request: GenerateItineraryRequest) -> TripResponse:
+        num_days = (request.end_date - request.start_date).days + 1
+        try:
+            timeout_s = float(getattr(get_settings(), "TRIP_GENERATION_TIMEOUT_SECONDS", 110.0))
+        except Exception:
+            timeout_s = 110.0
+
         logger.info(
-            "TRIP_GENERATE_START user_id=%s destination=%r days=%d budget=%.0f",
-            user_id, request.destination,
-            (request.end_date - request.start_date).days + 1,
-            request.budget,
+            "TRIP_GENERATE_START user_id=%s destination=%r days=%d budget=%.0f timeout=%.0fs",
+            user_id, request.destination, num_days, request.budget, timeout_s,
         )
 
         try:
             plan = await asyncio.wait_for(
                 self._planning.generate_plan(user_id, request),
-                timeout=85.0,
+                timeout=timeout_s,
             )
         except asyncio.TimeoutError as exc:
             logger.error(
-                "TRIP_GENERATE_TIMEOUT user_id=%s destination=%r timeout=85s",
-                user_id, request.destination,
+                "TRIP_GENERATE_TIMEOUT user_id=%s destination=%r timeout=%.0fs",
+                user_id, request.destination, timeout_s,
             )
             raise RuntimeError(
-                "Itinerary generation exceeded the server deadline (85s). Please try again."
+                f"Itinerary generation exceeded the server deadline ({int(timeout_s)}s). Please try again."
             ) from exc
+
+        # Strictly reject incomplete / partial multi-day plans — NEVER save partial trips to Firestore
+        if not plan.days or len(plan.days) < num_days or any(
+            not isinstance(d, dict) or not d.get("activities") for d in plan.days
+        ):
+            logger.error(
+                "TRIP_GENERATE_INCOMPLETE_ABORT destination=%r expected_days=%d actual_days=%d (not saving to Firestore)",
+                request.destination, num_days, len(plan.days or []),
+            )
+            raise RuntimeError(
+                f"Generated itinerary was incomplete for '{request.destination}' "
+                f"({len(plan.days or [])}/{num_days} days). No partial trip saved."
+            )
 
         logger.info(
             "TRIP_GENERATE_PLAN_OK destination=%r days=%d activities_total=%d",

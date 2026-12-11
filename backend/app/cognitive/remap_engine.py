@@ -192,6 +192,186 @@ class ReMAPEngine:
         return sys_p, usr_p, max_out, use_schema, diag
 
     # ------------------------------------------------------------------
+    # Staged Planning Orchestration Helpers (Stage A & Stage B)
+    # ------------------------------------------------------------------
+
+    def build_stage_a_structure_prompt(
+        self,
+        *,
+        planning_context: CognitivePlanningContext,
+        request: GenerateItineraryRequest,
+        num_days: int,
+        preferences: UserPreferences,
+        candidate_aliases: dict[str, Any],
+        model_name: str = "openai/gpt-oss-120b",
+        compression_level: str = "normal",
+    ):
+        sys_p, usr_p, max_out, use_schema, diag = self._context_builder.build_trip_structure_prompt(
+            planning_context=planning_context,
+            request=request,
+            num_days=num_days,
+            preferences=preferences,
+            candidate_aliases=candidate_aliases,
+            model_name=model_name,
+            compression_level=compression_level,
+        )
+        planning_context.add_stage(
+            PipelineStage(
+                stage_name="REMAP_REASONING",
+                component="ReMAPEngine",
+                status="ok",
+                summary=(
+                    f"ReMAP staged Stage A structure prompt ({diag.compression_level}): "
+                    f"est_in={diag.total_estimated_input_tokens}, max_out={max_out}, "
+                    f"model={diag.model_name}."
+                ),
+                items=len(getattr(planning_context, "geo_clusters", None) or []),
+                data_source="ReMAP+SCIF",
+            )
+        )
+        return sys_p, usr_p, max_out, use_schema, diag
+
+    @staticmethod
+    def validate_and_complete_trip_structure(
+        raw_structure: dict[str, Any] | None,
+        *,
+        num_days: int,
+        planning_context: CognitivePlanningContext,
+        candidate_aliases: dict[str, Any],
+        preferences: UserPreferences,
+    ) -> list[dict[str, Any]]:
+        """
+        Deterministically validate, deduplicate, and cluster-balance Stage A day
+        allocations. Ensures every day 1..num_days has disjoint verified attraction
+        candidates (3-5/day when available) without inventing places.
+        """
+        by_alias: dict[str, dict[str, Any]] = candidate_aliases.get("by_alias") or {}
+        by_pid: dict[str, dict[str, Any]] = candidate_aliases.get("by_place_id") or {}
+        all_attrs: list[tuple[str, dict[str, Any]]] = list(candidate_aliases.get("attractions") or [])
+        disliked = {c.lower().strip() for c in (getattr(preferences, "disliked_categories", None) or []) if c}
+
+        raw_days = (raw_structure or {}).get("days") if isinstance(raw_structure, dict) else None
+        day_map: dict[int, dict[str, Any]] = {}
+        used_aliases: set[str] = set()
+
+        def _resolve_alias(token: Any) -> str | None:
+            key = str(token or "").strip()
+            if key in by_alias and not by_alias[key].get("_is_meal"):
+                return key
+            if key in by_pid and not by_pid[key].get("_is_meal"):
+                return str(by_pid[key]["_alias"])
+            # Case-insensitive name match
+            low = key.lower()
+            if low:
+                for al, cand in all_attrs:
+                    if str(cand.get("name") or "").lower() == low:
+                        return al
+            return None
+
+        if isinstance(raw_days, list):
+            for idx, item in enumerate(raw_days, 1):
+                if not isinstance(item, dict):
+                    continue
+                d_num = int(item.get("day_number") or idx)
+                if not 1 <= d_num <= num_days or d_num in day_map:
+                    continue
+                cleaned_ids: list[str] = []
+                for tok in (item.get("attraction_ids") or []):
+                    resolved = _resolve_alias(tok)
+                    if resolved and resolved not in used_aliases:
+                        cand = by_alias[resolved]
+                        if str(cand.get("category") or "").lower() in disliked:
+                            continue
+                        used_aliases.add(resolved)
+                        cleaned_ids.append(resolved)
+                day_map[d_num] = {
+                    "day_number": d_num,
+                    "theme": str(item.get("theme") or f"Day {d_num} Highlights"),
+                    "cluster_id": str(item.get("cluster_id") or f"cluster_{d_num}"),
+                    "attraction_ids": cleaned_ids[:5],
+                    "meal_focus": list(item.get("meal_focus") or ["breakfast", "lunch", "dinner"])[:3],
+                }
+
+        # Deterministic cluster & preference fill for any missing days or under-allocated days
+        clusters = getattr(planning_context, "geo_clusters", None) or []
+        alias_for_pid = candidate_aliases.get("alias_for_pid") or {}
+        remaining_ordered = [
+            al for al, cand in all_attrs
+            if al not in used_aliases and str(cand.get("category") or "").lower() not in disliked
+        ]
+        # Fallback if disliked filtered everything
+        if not remaining_ordered:
+            remaining_ordered = [al for al, _ in all_attrs if al not in used_aliases]
+
+        for d_num in range(1, num_days + 1):
+            slot = day_map.get(d_num)
+            if slot is None:
+                cl_id = f"cluster_{d_num}"
+                theme = f"Day {d_num} Exploration"
+                if d_num - 1 < len(clusters) and isinstance(clusters[d_num - 1], dict):
+                    cl_id = str(clusters[d_num - 1].get("cluster_id") or cl_id)
+                    theme = str(clusters[d_num - 1].get("label") or theme).split("—")[0].strip()
+                slot = {
+                    "day_number": d_num,
+                    "theme": theme,
+                    "cluster_id": cl_id,
+                    "attraction_ids": [],
+                    "meal_focus": ["breakfast", "lunch", "dinner"],
+                }
+                day_map[d_num] = slot
+
+            # Seed from matching cluster first if < 3 attractions allocated
+            for cl in clusters:
+                if len(slot["attraction_ids"]) >= 4:
+                    break
+                if isinstance(cl, dict) and (cl.get("suggested_day") == d_num or cl.get("cluster_id") == slot["cluster_id"]):
+                    for pid in (cl.get("place_ids") or []):
+                        al = alias_for_pid.get(pid)
+                        if al and al not in used_aliases:
+                            used_aliases.add(al)
+                            slot["attraction_ids"].append(al)
+                            if al in remaining_ordered:
+                                remaining_ordered.remove(al)
+                        if len(slot["attraction_ids"]) >= 4:
+                            break
+
+            while len(slot["attraction_ids"]) < 3 and remaining_ordered:
+                nxt = remaining_ordered.pop(0)
+                used_aliases.add(nxt)
+                slot["attraction_ids"].append(nxt)
+
+        return [day_map[d] for d in range(1, num_days + 1)]
+
+    def build_stage_b_daily_prompt(
+        self,
+        *,
+        planning_context: CognitivePlanningContext,
+        request: GenerateItineraryRequest,
+        day_number: int,
+        day_date,
+        day_structure: dict[str, Any],
+        preferences: UserPreferences,
+        candidate_aliases: dict[str, Any],
+        exclude_candidate_ids: set[str] | None = None,
+        model_name: str = "openai/gpt-oss-120b",
+        compression_level: str = "normal",
+        concise_retry: bool = False,
+    ):
+        return self._context_builder.build_daily_planning_prompt(
+            planning_context=planning_context,
+            request=request,
+            day_number=day_number,
+            day_date=day_date,
+            day_structure=day_structure,
+            preferences=preferences,
+            candidate_aliases=candidate_aliases,
+            exclude_candidate_ids=exclude_candidate_ids,
+            model_name=model_name,
+            compression_level=compression_level,
+            concise_retry=concise_retry,
+        )
+
+    # ------------------------------------------------------------------
     # 2. Multi-turn Chat intent detection & personalized prompt builder
     # ------------------------------------------------------------------
 

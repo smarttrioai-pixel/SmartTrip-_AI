@@ -34,6 +34,7 @@ from app.core.token_budget import (
     compute_safe_max_output_tokens,
     estimate_messages_tokens,
     get_budget_for_model,
+    get_budget_for_operation,
 )
 from app.services.providers.base import BaseLLMProvider
 
@@ -148,9 +149,19 @@ def _is_payload_too_large_error(exc: Exception) -> bool:
     )
 
 
+def _is_truncation_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return (
+        "finish_reason" in text
+        or "truncated" in text
+        or "completion token limit" in text
+        or "incomplete json" in text
+    )
+
+
 def _is_retryable_error(exc: Exception) -> bool:
-    if _is_payload_too_large_error(exc):
-        return False  # Never retry identical payload — handled via compression/fallback
+    if _is_payload_too_large_error(exc) or _is_truncation_error(exc):
+        return False  # Never retry identical payload blindly — handled via adaptive recovery
     text = str(exc).lower()
     if any(p in text for p in _NON_FALLBACK_PHRASES):
         return False
@@ -266,6 +277,7 @@ class LLMService:
         temperature: float = 0.2,
         max_tokens: int = 2048,
         task: str = "itinerary",
+        operation: str = "",
         json_schema: dict | None = None,
         schema_name: str = "smarttrip_response",
         prompt_compressor: Callable | None = None,
@@ -274,8 +286,8 @@ class LLMService:
         Generate and parse a JSON object response.
 
         Routes `task="itinerary"` to `openai/gpt-oss-120b` and `task="chat"` to
-        `openai/gpt-oss-20b`, with `qwen/qwen3.8-27b` fallback on transient/429
-        errors or unrecoverable 413 after context compression.
+        `openai/gpt-oss-20b`, with `qwen/qwen3.8-27b` fallback on transient/429,
+        unrecoverable 413 after context compression, or persistent truncation recovery.
         """
         if _circuit_breaker.is_open():
             raise RuntimeError(
@@ -286,7 +298,11 @@ class LLMService:
         primary = self._select_provider(task)
         start = time.monotonic()
 
-        budget = get_budget_for_model(primary.model_name)
+        budget = (
+            get_budget_for_operation(primary.model_name, operation)
+            if operation
+            else get_budget_for_model(primary.model_name)
+        )
         est_in = estimate_messages_tokens(
             system_prompt, user_prompt,
             json_schema=json_schema if budget.supports_json_schema else None,
@@ -306,6 +322,7 @@ class LLMService:
             system_prompt,
             user_prompt,
             prompt_compressor=prompt_compressor,
+            operation_type=operation or task,
             temperature=temperature,
             max_tokens=effective_max_tokens,
             **extra_kwargs,
@@ -487,14 +504,15 @@ class LLMService:
         method_name: str,
         *args,
         prompt_compressor: Callable | None = None,
+        operation_type: str = "",
         **kwargs,
     ):
         """
         Execute `getattr(provider, method_name)(*args, **kwargs)` with:
           1. Circuit-breaker check.
           2. Exponential backoff + jitter on transient 429/5xx errors.
-          3. NEVER retry identical oversized HTTP 413 payloads — compress context
-             and clamp max_tokens first, then retry at most once before fallback.
+          3. NEVER retry identical oversized HTTP 413 or finish_reason='length' payloads —
+             apply controlled context/output recovery first, then retry at most once before fallback.
           4. Controlled fallback honoring the fallback model's own TPM budget.
         """
         if _circuit_breaker.is_open():
@@ -514,6 +532,7 @@ class LLMService:
             call_kwargs.pop("schema_name", None)
 
         compressed_413_attempts = 0
+        truncation_recovery_attempts = 0
         for attempt in range(1, _MAX_API_RETRIES + 2):
             start = time.monotonic()
             prompt_len = _estimate_prompt_length(cur_args)
@@ -544,11 +563,12 @@ class LLMService:
                 elapsed = time.monotonic() - start
                 last_error = exc
                 is_413 = _is_payload_too_large_error(exc)
+                is_trunc = _is_truncation_error(exc)
                 is_retryable = _is_retryable_error(exc)
 
                 logger.warning(
                     "%s failed (attempt %d/%d) | provider=%s model=%s "
-                    "latency=%.3fs retryable=%s payload_too_large=%s error=%s",
+                    "latency=%.3fs retryable=%s payload_too_large=%s truncated=%s error=%s",
                     operation,
                     attempt,
                     _MAX_API_RETRIES + 1,
@@ -557,8 +577,53 @@ class LLMService:
                     elapsed,
                     is_retryable,
                     is_413,
+                    is_trunc,
                     exc,
                 )
+
+                # On finish_reason='length' / incomplete JSON: shrink output scope, drop schema, retry once
+                if is_trunc and truncation_recovery_attempts < 1:
+                    truncation_recovery_attempts += 1
+                    op_budget = (
+                        get_budget_for_operation(primary_provider.model_name, operation_type)
+                        if operation_type
+                        else get_budget_for_model(primary_provider.model_name)
+                    )
+                    if prompt_compressor is not None and len(cur_args) == 2:
+                        try:
+                            recovered = prompt_compressor("concise_retry", op_budget)
+                            if recovered is not None:
+                                r_sys, r_usr, r_out, _ = recovered
+                                cur_args = (r_sys, r_usr)
+                                call_kwargs = dict(call_kwargs)
+                                call_kwargs.pop("json_schema", None)
+                                call_kwargs.pop("schema_name", None)
+                                call_kwargs["max_tokens"] = r_out
+                                logger.info(
+                                    "%s truncation_recovery applied | model=%s new_prompt_chars=%d new_max_tokens=%d",
+                                    operation, primary_provider.model_name, _estimate_prompt_length(cur_args), r_out,
+                                )
+                                continue
+                        except Exception as comp_exc:
+                            logger.warning("Truncation prompt_compressor failed: %s", comp_exc)
+                    elif len(cur_args) == 2 and isinstance(cur_args[1], str):
+                        # Strip strict schema and add concise-output constraint cleanly (never retrying identical payload)
+                        call_kwargs = dict(call_kwargs)
+                        call_kwargs.pop("json_schema", None)
+                        call_kwargs.pop("schema_name", None)
+                        concise_note = "\n\nCRITICAL RECOVERY: Output compact JSON with max 6 items and <=10 word descriptions."
+                        cur_args = (cur_args[0], cur_args[1] + concise_note)
+                        if "max_tokens" in call_kwargs:
+                            est_in_rec = estimate_messages_tokens(str(cur_args[0]), str(cur_args[1]))
+                            call_kwargs["max_tokens"] = compute_safe_max_output_tokens(
+                                op_budget, est_in_rec, max(op_budget.max_output_tokens, int(call_kwargs["max_tokens"]))
+                            )
+                        logger.info(
+                            "%s truncation_recovery inline concise note applied | model=%s max_tokens=%s",
+                            operation, primary_provider.model_name, call_kwargs.get("max_tokens"),
+                        )
+                        continue
+                    break
 
                 # On HTTP 413 (TPM exceeded): compress context & reduce max_tokens instead of retrying identical payload
                 if is_413 and compressed_413_attempts < 1:
@@ -601,10 +666,10 @@ class LLMService:
                 )
                 await asyncio.sleep(wait_seconds)
 
-        # Fallback path: ONLY if primary failed with retryable/429 OR 413 TPM exhaustion
+        # Fallback path: ONLY if primary failed with retryable/429, 413 TPM, OR truncation recovery exhausted
         if (
             last_error is not None
-            and (_is_retryable_error(last_error) or _is_payload_too_large_error(last_error))
+            and (_is_retryable_error(last_error) or _is_payload_too_large_error(last_error) or _is_truncation_error(last_error))
             and self._fallback_provider is not None
             and self._fallback_provider.model_name != primary_provider.model_name
         ):
@@ -616,8 +681,12 @@ class LLMService:
                 fb_kwargs.pop("json_schema", None)
                 fb_kwargs.pop("schema_name", None)
 
-            # Fit request strictly inside fallback model's own TPM budget (never assume unlimited!)
-            fb_budget = get_budget_for_model(fb.model_name)
+            # Fit request strictly inside fallback model's own TPM + operation budget (never assume unlimited!)
+            fb_budget = (
+                get_budget_for_operation(fb.model_name, operation_type)
+                if operation_type
+                else get_budget_for_model(fb.model_name)
+            )
             fb_est_in = estimate_messages_tokens(
                 str(fb_args[0]) if fb_args and isinstance(fb_args[0], str) else "",
                 str(fb_args[-1]) if fb_args and isinstance(fb_args[-1], str) else "",
