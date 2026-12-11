@@ -108,6 +108,31 @@ class Settings(BaseSettings):
         description="HTTP request timeout in seconds for GroqCloud requests.",
     )
 
+    GROQ_ITINERARY_TPM_LIMIT: int = Field(
+        default=8000,
+        description="Per-minute token (TPM) limit for GROQ_ITINERARY_MODEL on active tier.",
+    )
+
+    GROQ_CHAT_TPM_LIMIT: int = Field(
+        default=8000,
+        description="Per-minute token (TPM) limit for GROQ_CHAT_MODEL on active tier.",
+    )
+
+    GROQ_FALLBACK_TPM_LIMIT: int = Field(
+        default=6000,
+        description="Per-minute token (TPM) limit for GROQ_FALLBACK_MODEL on active tier.",
+    )
+
+    GROQ_TPM_SAFETY_RATIO: float = Field(
+        default=0.85,
+        description="Fraction of model TPM_LIMIT targeted per request (e.g. 0.85 of 8000 = 6800).",
+    )
+
+    GROQ_ITINERARY_MAX_TOKENS: int = Field(
+        default=3200,
+        description="Maximum completion tokens reserved for itinerary generation JSON.",
+    )
+
     @field_validator("GROQ_ITINERARY_MODEL", "GROQ_CHAT_MODEL", "GROQ_FALLBACK_MODEL")
     @classmethod
     def _validate_non_empty_model(cls, value: str) -> str:

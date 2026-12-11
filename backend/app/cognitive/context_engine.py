@@ -48,23 +48,29 @@ class ContextEngine:
         self._navigation = navigation_service or get_navigation_service()
 
     async def evaluate_context(
-        self, activity: dict, lat: float | None = None, lon: float | None = None
+        self,
+        activity: dict,
+        lat: float | None = None,
+        lon: float | None = None,
+        *,
+        weather_data: dict | None = None,
     ) -> ContextScoreBreakdown:
         """
         Evaluate real-time context metrics for an activity.
-
-        lat/lon are the geocoded destination coordinates — required for a
-        real weather lookup. Previously defaulted to Paris (48.8566, 2.3522)
-        when not supplied, meaning any caller that forgot to geocode the
-        actual destination silently got Paris's weather. Now: if
-        coordinates aren't available, weather is honestly marked
-        unavailable rather than defaulting to a real city's data.
+        Reuses pre-fetched `weather_data` when supplied so scoring never
+        fires redundant Open-Meteo HTTP calls per activity.
         """
         unavailable: list[str] = []
 
-        if lat is not None and lon is not None:
+        if weather_data is not None:
+            weather_score = weather_data.get("suitability_score", 0.5)
+            if weather_data.get("status") != "available":
+                unavailable.append("weather")
+        elif lat is not None and lon is not None:
             weather_data = await self._weather.get_forecast(lat, lon)
             weather_score = weather_data.get("suitability_score", 0.5)
+            if weather_data.get("status") != "available":
+                unavailable.append("weather")
         else:
             weather_score = 0.5
             unavailable.append("weather")

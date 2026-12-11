@@ -142,10 +142,20 @@ class ChatService:
             active_trip_context=trip_context_str,
         )
 
+        # Bounded conversation window keeps multi-turn chat within Groq 20B TPM budget
+        bounded_history: list[dict] = []
+        hist_chars = 0
+        for m in reversed(history[-10:]):
+            c_txt = (m.content or "")[:600]
+            if hist_chars + len(c_txt) > 2400:
+                break
+            bounded_history.insert(0, {"role": m.role, "content": c_txt})
+            hist_chars += len(c_txt)
+
         # Routed to GroqCloud GPT-OSS 20B (with Qwen 3.8 27B fallback)
         reply_text = await self._llm.chat(
             system_prompt=SYSTEM_PROMPT,
-            history=[{"role": m.role, "content": m.content} for m in history],
+            history=bounded_history,
             user_prompt=enriched_prompt,
             max_tokens=1024,
         )

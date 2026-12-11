@@ -20,12 +20,22 @@ Enhanced (SCIF orchestrator):
 """
 from __future__ import annotations
 
+import re
+from typing import Any
+
 from app.cognitive.live_context import CognitiveContext, CognitivePlanningContext
 from app.cognitive.memory_engine import MemoryContext
-from app.schemas.trip import GenerateItineraryRequest
+from app.core.token_budget import (
+    TokenDiagnostics,
+    compute_safe_max_output_tokens,
+    estimate_messages_tokens,
+    estimate_tokens,
+    get_budget_for_model,
+)
 from app.models.user import UserPreferences
+from app.schemas.trip import GenerateItineraryRequest
 
-ITINERARY_MAX_TOKENS = 8192   # Prevents JSON truncation in multi-day itineraries
+ITINERARY_MAX_TOKENS = 3200   # Safe completion budget within Groq 8,000 TPM on_demand ceiling
 
 # Strict JSON Schema for Groq Structured Outputs (planning intent)
 ITINERARY_INTENT_JSON_SCHEMA: dict = {
@@ -145,29 +155,121 @@ class ContextBuilder:
         num_days: int,
         preferences: UserPreferences,
         memory_context: MemoryContext | None = None,
+        *,
+        compression_level: str = "normal",
     ) -> tuple[str, str]:
         """
         Full SCIF prompt builder accepting CognitivePlanningContext from
-        SCIFOrchestrator. Injects ALL agent outputs and constraints.
-
-        This is the primary method when SCIFOrchestrator runs. It produces
-        a richer prompt than build_planning_prompt_with_context() because
-        it includes budget analysis, profile-derived SCIF constraints, and
-        per-agent contribution summaries.
+        SCIFOrchestrator with intelligent context compression to respect Groq
+        model TPM budgets while preserving destination discovery, SCIF
+        personalization, and ReMAP reasoning.
 
         Never exposes API keys, user IDs, or raw embedding vectors.
         """
-        system_prompt = self._planning_system_prompt()
+        system_prompt = self._planning_system_prompt(compact=(compression_level != "normal"))
         user_prompt = self._build_user_prompt(
-            request, num_days, preferences, memory_context
+            request,
+            num_days,
+            preferences,
+            memory_context,
+            include_memory=False,
+            include_static_rules=False,
         )
 
-        # Build the SCIF context section from CognitivePlanningContext
-        scif_section = self._build_full_scif_section(planning_context)
+        scif_section, _ = self._build_full_scif_section(
+            planning_context,
+            compression_level=compression_level,
+            preferences=preferences,
+        )
         if scif_section:
             user_prompt = user_prompt + "\n\n" + scif_section
 
         return system_prompt, user_prompt
+
+    def build_planning_prompt_budgeted(
+        self,
+        planning_context: CognitivePlanningContext,
+        request: GenerateItineraryRequest,
+        num_days: int,
+        preferences: UserPreferences,
+        memory_context: MemoryContext | None = None,
+        *,
+        model_name: str = "openai/gpt-oss-120b",
+        requested_max_tokens: int = ITINERARY_MAX_TOKENS,
+        json_schema: dict | None = None,
+        start_level: str = "normal",
+    ) -> tuple[str, str, int, bool, TokenDiagnostics]:
+        """
+        Build planning prompt cleanly inside the target model's TPM budget.
+        Automatically steps down compression (`normal` -> `compact` -> `minimal`)
+        and adjusts `max_output_tokens` + strict schema usage if needed.
+
+        Returns:
+            (system_prompt, user_prompt, max_output_tokens, use_strict_schema, TokenDiagnostics)
+        """
+        budget = get_budget_for_model(model_name, override_max_output=requested_max_tokens)
+        levels = ["normal", "compact", "minimal"]
+        if start_level in levels:
+            levels = levels[levels.index(start_level):]
+
+        chosen_sys = ""
+        chosen_usr = ""
+        chosen_level = levels[-1]
+        chosen_schema = json_schema if budget.supports_json_schema else None
+        chosen_sec_tokens = {"candidates": 0, "memory": 0, "weather": 0}
+        chosen_out = budget.max_output_tokens
+        chosen_in = 0
+
+        for lvl in levels:
+            sys_p = self._planning_system_prompt(compact=(lvl != "normal"))
+            base_u = self._build_user_prompt(
+                request,
+                num_days,
+                preferences,
+                memory_context,
+                include_memory=False,
+                include_static_rules=False,
+            )
+            scif_p, sec_tokens = self._build_full_scif_section(
+                planning_context,
+                compression_level=lvl,
+                preferences=preferences,
+            )
+            usr_p = f"{base_u}\n\n{scif_p}" if scif_p else base_u
+            # On minimal level, drop strict json_schema overhead (~220 tokens) to use json_object cleanly
+            lvl_schema = (
+                json_schema
+                if (budget.supports_json_schema and lvl != "minimal")
+                else None
+            )
+            est_in = estimate_messages_tokens(sys_p, usr_p, json_schema=lvl_schema)
+            safe_out = compute_safe_max_output_tokens(budget, est_in, requested_max_tokens)
+
+            chosen_sys = sys_p
+            chosen_usr = usr_p
+            chosen_level = lvl
+            chosen_schema = lvl_schema
+            chosen_sec_tokens = sec_tokens
+            chosen_out = safe_out
+            chosen_in = est_in
+
+            if est_in <= budget.max_input_tokens and (est_in + safe_out) <= budget.safe_total_budget:
+                break
+
+        diag = TokenDiagnostics(
+            model_name=budget.model_name,
+            system_prompt_tokens=estimate_tokens(chosen_sys),
+            user_prompt_tokens=estimate_tokens(chosen_usr),
+            candidate_context_tokens=chosen_sec_tokens["candidates"],
+            memory_context_tokens=chosen_sec_tokens["memory"],
+            weather_context_tokens=chosen_sec_tokens["weather"],
+            total_estimated_input_tokens=chosen_in,
+            max_output_tokens=chosen_out,
+            compression_level=chosen_level,
+            tpm_limit=budget.tpm_limit,
+            safe_total_budget=budget.safe_total_budget,
+        )
+        return chosen_sys, chosen_usr, chosen_out, chosen_schema is not None, diag
 
     def build_chat_context(
         self,
@@ -180,50 +282,39 @@ class ContextBuilder:
         return f"{mem_text}\n\nUser Question: {user_message}" if mem_text else user_message
 
     @staticmethod
-    def _planning_system_prompt() -> str:
+    def _planning_system_prompt(*, compact: bool = False) -> str:
+        if compact:
+            return (
+                "You are SmartTrip AI's itinerary intent planner. Output ONLY valid JSON matching "
+                "keys {days:[{day_number,title,activities:[{time,slot_intent,place_query,place_type_hint,"
+                "category,meal_type,food_query,estimated_cost,preferred_duration_minutes,reason}]}],"
+                "estimated_total_cost}.\n"
+                "Rules: (1) Anchor place_query/food_query on distinct places from VERIFIED CANDIDATE PLACES "
+                "when provided; never repeat a place across days. "
+                "(2) Full day: 6-8 items = 3-5 genuine attractions (sights/culture/nature/shopping/adventure) "
+                "+ 1 breakfast + 1 lunch + 1 dinner (category='meal'); scale half-days. "
+                "(3) Never map restaurants to sights, never fabricate addresses/coords/ratings/hours, "
+                "and add airport transfers only if transport='flight'. Keep times chronological and cluster nearby stops."
+            )
         return (
             "You are the itinerary planning component of SmartTrip AI. "
-            "Your ONLY job is to output a PLANNING INTENT — a structured day-by-day "
-            "schedule of what to do, when, and why. "
-            "You do NOT know actual place names, addresses, ratings, or opening hours. "
-            "The Places API will find real places after you generate the intent.\n\n"
-            "CRITICAL RULES:\n"
-            "1. Output what KIND of place you want (slot_intent) and an exact search "
-            "   query (place_query). When VERIFIED CANDIDATE PLACES are provided in the "
-            "   context below, anchor each place_query/food_query on distinct real verified "
-            "   places from that list and respect their opening hours/categories.\n"
-            "2. ATTRACTION DENSITY: For every FULL DAY, schedule 6-8 total activities "
-            "   consisting of 3-5 GENUINE sightseeing/experience attractions (sights, culture, "
-            "   nature, shopping, adventure) PLUS 1 breakfast, 1 lunch, and 1 dinner (meal). "
-            "   For half-day requests, scale proportionally. NEVER count meals as attractions, "
-            "   NEVER split one attraction into multiple slots, and NEVER repeat the same "
-            "   place across days.\n"
-            "3. STRICT CATEGORY MAPPING: Breakfast/Lunch/Dinner/Restaurant -> category 'meal'; "
-            "   Beach/Viewpoint/Landmark -> 'sights'; Historical monument/Temple/Museum -> 'culture'; "
-            "   Park/Garden/Waterfall -> 'nature'; Market/Mall -> 'shopping'; "
-            "   Zoo/Aquarium/Trek/Adventure -> 'adventure'. NEVER classify a restaurant as 'sights'.\n"
-            "4. Do NOT invent addresses, coordinates, ratings, reviews, opening hours, or images.\n"
-            "5. Transport is a hard constraint. Only include an airport/flight "
-            "   transfer when transport is 'flight'. Never assume arrivals by air.\n"
-            "6. LIVE CONDITIONS & SCIF CONSTRAINTS: Treat weather, opening hours, and SCIF "
-            "   constraints below as hard rules. Group nearby places together cleanly.\n\n"
-            "Daily scheduling flow: Breakfast (~08:30-09:00 AM) -> 2 morning attractions -> "
-            "Lunch (~01:00 PM) -> 1-2 afternoon attractions -> late-afternoon viewpoint/beach/market "
-            "(~04:30-05:30 PM) -> Dinner (~07:30-08:00 PM).\n\n"
-            "Use strictly ascending chronological times within each day with realistic travel gaps.\n\n"
-            "Required JSON schema:\n"
-            '{"days":[{"day_number":1,"title":"string","activities":['
-            '{"time":"09:00 AM",'
-            '"slot_intent":"what kind of place/activity (e.g. visit Kailasagiri hilltop park)",'
-            '"place_query":"specific search query for real places (e.g. Kailasagiri Visakhapatnam)",'
-            '"place_type_hint":"primary Google place type hint (e.g. park | museum | hindu_temple | beach)",'
-            '"category":"sights|culture|nature|shopping|adventure|meal|transport|rest",'
-            '"meal_type":"breakfast|lunch|dinner|null",'
-            '"food_query":"local food/cuisine search query for restaurants (e.g. Andhra tiffin breakfast)|null",'
-            '"estimated_cost":0.0,'
-            '"preferred_duration_minutes":90,'
-            '"reason":"1 sentence why this fits the user"}]}],'
-            '"estimated_total_cost":0.0}'
+            "Output a PLANNING INTENT JSON — Places API verifies exact details afterward.\n\n"
+            "RULES:\n"
+            "1. Anchor place_query/food_query on distinct real places from VERIFIED CANDIDATE PLACES "
+            "when provided; never invent addresses, coordinates, ratings, or opening hours.\n"
+            "2. Full day density: 6-8 items = 3-5 attractions (sights|culture|nature|shopping|adventure) "
+            "+ 1 breakfast + 1 lunch + 1 dinner (category='meal'). Scale half-days. Never repeat places across days.\n"
+            "3. Category mapping: meals/cafes->'meal'; beach/viewpoint/landmark->'sights'; "
+            "monument/temple/museum->'culture'; park/garden/waterfall->'nature'; market/mall->'shopping'; zoo/trek->'adventure'.\n"
+            "4. Transport is a hard constraint: add airport/flight transfer ONLY when transport='flight'.\n"
+            "5. Treat weather, opening hours, and SCIF constraints as hard rules; group nearby places in chronological order "
+            "(~08:30 breakfast, 2 morning stops, ~01:00 lunch, 1-2 afternoon stops, ~04:30 viewpoint/market, ~07:30 dinner).\n\n"
+            "JSON shape: {\"days\":[{\"day_number\":1,\"title\":\"string\",\"activities\":[{"
+            "\"time\":\"09:00 AM\",\"slot_intent\":\"short intent\",\"place_query\":\"place + city\","
+            "\"place_type_hint\":\"google_type\",\"category\":\"sights|culture|nature|shopping|adventure|meal|transport|rest\","
+            "\"meal_type\":\"breakfast|lunch|dinner|null\",\"food_query\":\"cuisine query|null\","
+            "\"estimated_cost\":0.0,\"preferred_duration_minutes\":90,\"reason\":\"1 short sentence\"}]}],"
+            "\"estimated_total_cost\":0.0}"
         )
 
     @staticmethod
@@ -233,180 +324,286 @@ class ContextBuilder:
         preferences: UserPreferences,
         memory_context: MemoryContext | None,
         risk_note: str = "",
+        *,
+        include_memory: bool = True,
+        include_static_rules: bool = True,
     ) -> str:
         lines = [
             f"Destination: {request.destination}",
             f"Duration: {num_days} days ({request.start_date} to {request.end_date})",
-            f"Number of travelers: {getattr(request, 'num_travelers', 1) or 1}",
-            f"Budget: {request.budget} {request.currency}",
-            f"Travel style: {request.travel_style}",
-            f"Transport: {request.transport or 'any'}",
+            f"Travelers: {getattr(request, 'num_travelers', 1) or 1} | Budget: {request.budget} {request.currency} | Style: {request.travel_style} | Transport: {request.transport or 'any'}",
             f"Interests: {', '.join(request.interests) if request.interests else 'general sightseeing'}",
         ]
         if getattr(request, "starting_location", None):
-            lines.append(f"Starting location: {request.starting_location}")
+            lines.append(f"From: {request.starting_location}")
         effective_accommodation = getattr(request, "accommodation_preference", None) or preferences.accommodation
-        if effective_accommodation:
-            lines.append(f"Accommodation preference: {effective_accommodation}")
         effective_food = getattr(request, "food_preference", None) or preferences.food_preference
+        pref_bits: list[str] = []
+        if effective_accommodation:
+            pref_bits.append(f"stay={effective_accommodation}")
         if effective_food and effective_food != "no_preference":
-            lines.append(f"Food preference: {effective_food}")
+            pref_bits.append(f"food={effective_food}")
         if preferences.interests:
-            lines.append(f"User preference interests: {', '.join(preferences.interests)}")
+            pref_bits.append(f"profile_interests={', '.join(preferences.interests[:5])}")
         if preferences.transport and preferences.transport != "any" and request.transport == "any":
-            lines.append(f"Stored user transport preference: {preferences.transport}")
-        if memory_context is not None:
-            mem_text = memory_context.as_prompt_context()
+            pref_bits.append(f"preferred_transport={preferences.transport}")
+        if pref_bits:
+            lines.append("Preferences: " + "; ".join(pref_bits))
+
+        if include_memory and memory_context is not None:
+            mem_text = memory_context.as_prompt_context(compact=True)
             if mem_text:
-                lines.append(f"User memory context: {mem_text}")
+                lines.append(f"Memory: {mem_text}")
         if risk_note:
             lines.append(f"Risk note: {risk_note}")
-
-        lines.append(
-            "\nPlanning constraints: create exactly the requested number of days; "
-            "include 3-5 distinct sightseeing/cultural/nature/experience attractions AND "
-            "breakfast, lunch, and dinner on each full day (6-8 activities/day, scaled for half-days); "
-            "cluster nearby attractions together each day to avoid long cross-city backtracking; "
-            "never repeat an attraction across days; prioritize local cuisine with useful food_query; "
-            "do not invent an airport transfer unless air travel is explicitly confirmed; "
-            "and keep each day's activities in ascending chronological order."
-        )
+        if include_static_rules:
+            lines.append(
+                "Plan exactly the requested days with 3-5 non-repeated attractions and meals/day in chronological cluster order."
+            )
         return "\n".join(lines)
 
     @staticmethod
-    def _build_full_scif_section(ctx: CognitivePlanningContext) -> str:
+    def _select_balanced_candidates(
+        attractions: list[dict[str, Any]],
+        restaurants: list[dict[str, Any]],
+        *,
+        num_days: int,
+        compression_level: str,
+        geo_clusters: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """
-        Build the complete SCIF context section for Qwen from CognitivePlanningContext.
+        Rank & select a balanced, high-signal candidate pool for the LLM prompt:
+        preserves iconic/major verified landmarks, category diversity, and cluster coverage
+        while leaving surplus candidates & rejected POIs in backend memory.
+        """
+        tier_rank = {"iconic": 0, "major": 1, "secondary": 2, "local_recreation": 3, "low_value_or_generic": 4}
+        if compression_level == "minimal":
+            attr_limit = min(9, max(5, num_days * 2 + 1))
+            rest_limit = min(4, max(3, num_days + 1))
+        elif compression_level == "compact":
+            attr_limit = min(13, max(7, num_days * 3 + 1))
+            rest_limit = min(6, max(4, num_days * 2))
+        else:
+            attr_limit = min(18, max(8, num_days * 4 + 2))
+            rest_limit = min(9, max(5, num_days * 2 + 1))
 
-        Includes:
-        - Verified weather per travel date
-        - Budget analysis and constraints
-        - SCIF Pass 1 constraints (profile, memory, navigation, safety)
-        - Memory summary
+        cluster_names_priority: set[str] = set()
+        for cl in geo_clusters[:max(num_days, 4)]:
+            if isinstance(cl, dict):
+                for nm in (cl.get("places") or [])[:3]:
+                    cluster_names_priority.add(str(nm).lower().strip())
 
-        Never exposes: API keys, user IDs, raw embeddings, raw coordinates.
+        def _attr_key(p: dict[str, Any]) -> tuple[int, int, int, float]:
+            src_prio = 0 if p.get("source") == "google" else 1
+            t_prio = tier_rank.get(str(p.get("tourism_tier") or "secondary"), 2)
+            in_cl = 0 if str(p.get("name") or "").lower().strip() in cluster_names_priority else 1
+            sc = float(p.get("tourism_score") or (p.get("rating") or 0.0) / 5.0)
+            return (src_prio, t_prio, in_cl, -sc)
+
+        sorted_attrs = sorted(
+            [a for a in attractions if isinstance(a, dict) and a.get("name")],
+            key=_attr_key,
+        )
+        # Round-robin pick across categories first to protect diversity without losing icons
+        selected_attrs: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        by_cat: dict[str, list[dict[str, Any]]] = {}
+        for a in sorted_attrs:
+            cat = str(a.get("category") or "sights").lower()
+            by_cat.setdefault(cat, []).append(a)
+        while len(selected_attrs) < attr_limit and any(by_cat.values()):
+            for cat in list(by_cat.keys()):
+                bucket = by_cat[cat]
+                while bucket:
+                    cand = bucket.pop(0)
+                    nm_key = str(cand.get("name") or "").lower().strip()
+                    if nm_key and nm_key not in seen_names:
+                        seen_names.add(nm_key)
+                        selected_attrs.append(cand)
+                        break
+                if len(selected_attrs) >= attr_limit:
+                    break
+
+        sorted_rests = sorted(
+            [r for r in restaurants if isinstance(r, dict) and r.get("name")],
+            key=lambda r: (
+                0 if r.get("source") == "google" else 1,
+                -float(r.get("rating") or 0.0),
+            ),
+        )[:rest_limit]
+
+        return selected_attrs, sorted_rests
+
+    @staticmethod
+    def _compact_hours_hint(raw_hours: Any) -> str:
+        s = str(raw_hours or "").strip()
+        if not s:
+            return ""
+        if "24 hours" in s.lower():
+            return "24h"
+        if len(s) <= 24:
+            return s
+        # Extract first time window like "9:00 AM - 5:30 PM" instead of repeating all 7 days
+        m = re.search(r"(\d{1,2}(?::\d{2})?\s*(?:AM|PM)?\s*[-–]\s*\d{1,2}(?::\d{2})?\s*(?:AM|PM)?)", s, re.I)
+        return m.group(1) if m else ""
+
+    @classmethod
+    def _build_full_scif_section(
+        cls,
+        ctx: CognitivePlanningContext,
+        *,
+        compression_level: str = "normal",
+        preferences: UserPreferences | None = None,
+    ) -> tuple[str, dict[str, int]]:
+        """
+        Build a compressed, non-duplicated SCIF context section.
+        Returns (section_text, {"candidates": tok, "memory": tok, "weather": tok}).
         """
         lines: list[str] = []
+        sec_tokens = {"candidates": 0, "memory": 0, "weather": 0}
 
-        # --- 1. Weather ---
+        # --- 1. Weather (only when available; omit when unavailable) ---
         live = ctx.live_context
         weather_lines: list[str] = []
         for d, snap in sorted(live.weather_by_date.items()):
             if snap.status == "available":
-                temp_str = ""
-                if snap.temperature_max is not None and snap.temperature_min is not None:
-                    temp_str = f", {snap.temperature_min:.0f}\u2013{snap.temperature_max:.0f}\u00b0C"
-                rain_str = ""
-                if snap.rain_probability is not None:
-                    rain_str = f", rain probability {int(snap.rain_probability * 100)}%"
-                weather_lines.append(
-                    f"  {d.strftime('%b %d (%A)')}: {snap.condition}{temp_str}{rain_str}"
-                    f" [source: open-meteo]"
+                temp_str = (
+                    f" {snap.temperature_min:.0f}-{snap.temperature_max:.0f}C"
+                    if snap.temperature_max is not None and snap.temperature_min is not None
+                    else ""
                 )
+                rain_str = (
+                    f" rain:{int(snap.rain_probability * 100)}%"
+                    if snap.rain_probability is not None
+                    else ""
+                )
+                weather_lines.append(f"  {d.strftime('%b %d')}: {snap.condition}{temp_str}{rain_str}")
 
         if weather_lines:
-            lines.append("=== VERIFIED LIVE WEATHER (do not override) ===")
-            lines.extend(weather_lines)
+            w_block = ["=== WEATHER (open-meteo) ===", *weather_lines[:max(ctx.num_days, 5)]]
+            sec_tokens["weather"] = estimate_tokens("\n".join(w_block))
+            lines.extend(w_block)
 
-        # --- 2. Budget section ---
+        # --- 2. Budget & Essential Constraints (deduplicated) ---
         if ctx.budget_context:
             bc = ctx.budget_context
-            lines.append("")
-            lines.append("=== BUDGET ANALYSIS (from BudgetAgent) ===")
             lines.append(
-                f"  Total budget: {bc.currency} {bc.total_budget:.0f} "
-                f"for {bc.num_days} days \u2192 {bc.currency} {bc.daily_budget:.0f}/day"
-            )
-            lines.append(
-                f"  Budget tier: {bc.tier.replace('_', ' ').upper()} | "
-                f"Meals: {bc.currency} {bc.meal_budget_per_day:.0f}/day | "
-                f"Activities: {bc.currency} {bc.activity_budget_per_day:.0f}/day"
+                f"=== BUDGET ({bc.tier}) === {bc.currency} {bc.total_budget:.0f} total | "
+                f"{bc.daily_budget:.0f}/day (meals ~{bc.meal_budget_per_day:.0f}, activities ~{bc.activity_budget_per_day:.0f})"
             )
 
-        # --- 3. All SCIF constraints ---
+        max_constraints = 3 if compression_level == "minimal" else (5 if compression_level == "compact" else 8)
         all_constraints = ctx.all_constraints()
         if all_constraints:
-            lines.append("")
-            lines.append("=== SCIF PLANNING CONSTRAINTS (hard rules \u2014 do not violate) ===")
-            for c in all_constraints:
-                lines.append(f"  CONSTRAINT: {c}")
+            seen_c: set[str] = set()
+            comp_constraints: list[str] = []
+            # Prioritize negative / safety / transport / dietary hard rules first
+            prioritized = sorted(
+                all_constraints,
+                key=lambda c: 0 if any(k in c.lower() for k in ("avoid", "never", "must", "vegetarian", "vegan", "halal", "jain", "transport", "rain", "budget")) else 1,
+            )
+            for c in prioritized:
+                c_clean = str(c).strip()
+                if not c_clean:
+                    continue
+                c_short = c_clean[:140] if compression_level != "normal" else c_clean[:190]
+                if c_short.lower() not in seen_c:
+                    seen_c.add(c_short.lower())
+                    comp_constraints.append(f"- {c_short}")
+                if len(comp_constraints) >= max_constraints:
+                    break
+            if comp_constraints:
+                lines.append("=== CONSTRAINTS ===")
+                lines.extend(comp_constraints)
 
-        # --- 4. Geographical Clusters & Verified Candidate Places ---
+        # --- 3. Geographical Clusters ---
         geo_clusters = getattr(ctx, "geo_clusters", None) or []
+        cluster_cap = 2 if compression_level == "minimal" else (3 if compression_level == "compact" else 5)
         if geo_clusters:
-            lines.append("")
-            lines.append("=== GEOGRAPHICAL CLUSTERS (assign one corridor/area per day to minimize travel) ===")
-            for cl in geo_clusters[:6]:
+            cl_lines: list[str] = ["=== GEO CLUSTERS (1 area/day) ==="]
+            for cl in geo_clusters[:cluster_cap]:
                 if not isinstance(cl, dict):
                     continue
-                places_preview = ", ".join(cl.get("places", [])[:6])
+                places_preview = ", ".join(cl.get("places", [])[: (4 if compression_level == "minimal" else 5)])
                 if places_preview:
-                    lines.append(
-                        f"  Day {cl.get('suggested_day', 1)} suggestion [{cl.get('label', 'Zone')}]: {places_preview}"
-                    )
+                    cl_lines.append(f"  D{cl.get('suggested_day', 1)}: {places_preview}")
+            if len(cl_lines) > 1:
+                lines.extend(cl_lines)
 
+        # --- 4. Verified Candidate Places (compressed representation) ---
         cand_attractions = getattr(ctx, "candidate_attractions", None) or []
         cand_restaurants = getattr(ctx, "candidate_restaurants", None) or []
-        if cand_attractions or cand_restaurants:
+        sel_attrs, sel_rests = cls._select_balanced_candidates(
+            cand_attractions,
+            cand_restaurants,
+            num_days=getattr(ctx, "num_days", 1),
+            compression_level=compression_level,
+            geo_clusters=geo_clusters,
+        )
+        if sel_attrs or sel_rests:
             places_provider = getattr(ctx, "places_provider_used", "google") or "google"
-            lines.append("")
-            lines.append(
-                f"=== VERIFIED CANDIDATE PLACES (from {places_provider} \u2014 "
-                "prefer these real places for place_query / food_query) ==="
-            )
-            attr_show_limit = min(30, max(12, getattr(ctx, "num_days", 1) * 7))
-            for p in cand_attractions[:attr_show_limit]:
-                if not isinstance(p, dict):
-                    continue
-                name = p.get("name") or ""
-                if not name:
-                    continue
-                meta_parts = []
-                if p.get("category"):
-                    meta_parts.append(str(p["category"]))
-                if p.get("rating") is not None:
-                    rev = f" ({p['user_ratings_total']} reviews)" if p.get("user_ratings_total") else ""
-                    meta_parts.append(f"rating {p['rating']}{rev}")
-                if p.get("opening_hours"):
-                    meta_parts.append(f"hours: {p['opening_hours']}")
-                if p.get("address"):
-                    meta_parts.append(str(p["address"]))
-                if p.get("place_id"):
-                    meta_parts.append(f"id:{p['place_id']}")
-                meta_str = f" [{'; '.join(meta_parts)}]" if meta_parts else ""
-                lines.append(f"  ATTRACTION: {name}{meta_str}")
+            cand_lines: list[str] = [
+                f"=== VERIFIED CANDIDATE PLACES ({places_provider}) ==="
+            ]
+            for p in sel_attrs:
+                name = str(p.get("name") or "").strip()
+                cat = str(p.get("category") or "sights")
+                prov = str(p.get("source") or "google")
+                ver = "verified" if (p.get("verification") or {}).get("identity_verified", prov == "google") else "loc_match"
+                tier = str(p.get("tourism_tier") or "major")
+                coords = (
+                    f"{float(p['lat']):.3f},{float(p['lon']):.3f}"
+                    if p.get("lat") is not None and p.get("lon") is not None
+                    else ""
+                )
+                tags = [cat, tier, prov, ver]
+                if coords:
+                    tags.append(coords)
+                if p.get("rating") is not None and compression_level == "normal":
+                    tags.append(f"{float(p['rating']):.1f}*")
+                if p.get("place_id") and compression_level == "normal":
+                    tags.append(f"id:{p['place_id']}")
+                hrs = cls._compact_hours_hint(p.get("opening_hours")) if compression_level == "normal" else ""
+                desc = f" | {hrs}" if hrs else ""
+                cand_lines.append(f"A: {name} [{'|'.join(tags)}]{desc}")
 
-            rest_show_limit = min(12, max(8, getattr(ctx, "num_days", 1) * 4))
-            for r in cand_restaurants[:rest_show_limit]:
-                if not isinstance(r, dict):
-                    continue
-                name = r.get("name") or ""
-                if not name:
-                    continue
-                meta_parts = []
-                if r.get("category"):
-                    meta_parts.append(str(r["category"]))
-                if r.get("rating") is not None:
-                    rev = f" ({r['user_ratings_total']} reviews)" if r.get("user_ratings_total") else ""
-                    meta_parts.append(f"rating {r['rating']}{rev}")
-                if r.get("opening_hours"):
-                    meta_parts.append(f"hours: {r['opening_hours']}")
-                if r.get("address"):
-                    meta_parts.append(str(r["address"]))
-                meta_str = f" [{'; '.join(meta_parts)}]" if meta_parts else ""
-                lines.append(f"  RESTAURANT: {name}{meta_str}")
+            for r in sel_rests:
+                name = str(r.get("name") or "").strip()
+                prov = str(r.get("source") or "google")
+                ver = "verified" if (r.get("verification") or {}).get("identity_verified", prov == "google") else "loc_match"
+                coords = (
+                    f"{float(r['lat']):.3f},{float(r['lon']):.3f}"
+                    if r.get("lat") is not None and r.get("lon") is not None
+                    else ""
+                )
+                r_tags = ["meal", prov, ver]
+                if coords:
+                    r_tags.append(coords)
+                if r.get("rating") is not None and compression_level == "normal":
+                    r_tags.append(f"{float(r['rating']):.1f}*")
+                cand_lines.append(f"R: {name} [{'|'.join(r_tags)}]")
 
-        # --- 5. Memory summary (safe, not raw embeddings) ---
+            sec_tokens["candidates"] = estimate_tokens("\n".join(cand_lines))
+            lines.extend(cand_lines)
+
+        # --- 5. Memory & Negative Preferences Summary (compressed, no conversation history) ---
+        mem_bits: list[str] = []
+        disliked_cats = list(getattr(preferences, "disliked_categories", None) or []) if preferences else []
+        if disliked_cats:
+            mem_bits.append(f"Avoid: {', '.join(disliked_cats[:5])}")
         if ctx.memory_summary:
-            lines.append("")
-            lines.append("=== USER MEMORY (from Firestore \u2014 past trip preferences) ===")
-            lines.append(f"  {ctx.memory_summary[:400]}")
+            mem_char_cap = 120 if compression_level == "minimal" else (180 if compression_level == "compact" else 280)
+            cleaned_mem = re.sub(r"\s+", " ", ctx.memory_summary).strip()
+            mem_bits.append(cleaned_mem[:mem_char_cap])
+        if mem_bits:
+            m_block = "=== USER MEMORY ===\n" + " | ".join(mem_bits)
+            sec_tokens["memory"] = estimate_tokens(m_block)
+            lines.append(m_block)
 
         if not lines:
-            return ""
+            return "", sec_tokens
 
-        lines.append("=== END SCIF CONTEXT ===")
-        return "\n".join(lines)
+        return "\n".join(lines), sec_tokens
 
     @staticmethod
     def _build_live_context_section(cognitive_context: CognitiveContext) -> str:

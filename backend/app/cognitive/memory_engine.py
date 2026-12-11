@@ -73,16 +73,32 @@ class MemoryContext:
         self.relevant_preferences = relevant_preferences
         self.feature_weights = feature_weights
 
-    def as_prompt_context(self) -> str:
-        """Renders the memory context as text a planning prompt can include."""
+    def as_prompt_context(self, *, compact: bool = False, max_prefs: int = 5) -> str:
+        """Renders the memory context as concise text a planning prompt can include."""
         lines: list[str] = []
         if self.relevant_preferences:
-            lines.append("Known user preferences, from past behavior:")
+            seen_prefs: set[str] = set()
+            prefs_out: list[str] = []
             for pref in self.relevant_preferences:
-                lines.append(f"- {pref.source_text}")
-        weight_notes = [f"{k}={v:+.2f}" for k, v in self.feature_weights.items() if abs(v) > 0.1]
+                txt = (getattr(pref, "source_text", None) or str(pref)).strip()
+                if txt and txt.lower() not in seen_prefs:
+                    seen_prefs.add(txt.lower())
+                    prefs_out.append(txt[:100] if compact else txt)
+                if len(prefs_out) >= max_prefs:
+                    break
+            if prefs_out:
+                if compact:
+                    lines.append("Preferences: " + "; ".join(prefs_out))
+                else:
+                    lines.append("Known user preferences, from past behavior:")
+                    lines.extend(f"- {p}" for p in prefs_out)
+        weight_notes = [
+            f"{k}={v:+.2f}"
+            for k, v in (self.feature_weights or {}).items()
+            if isinstance(v, (int, float)) and abs(v) > 0.1
+        ]
         if weight_notes:
-            lines.append("Learned tendencies: " + ", ".join(weight_notes))
+            lines.append("Tendencies: " + ", ".join(weight_notes[:6]))
         return "\n".join(lines)
 
 

@@ -97,14 +97,19 @@ def _unavailable_day(date_str: str, reason: str = "api_error") -> dict[str, Any]
     }
 
 
+_LAST_RETRY_AFTER_BY_URL: dict[str, float] = {}
+
+
 async def _http_get_with_retry(url: str) -> tuple[httpx.Response | None, bool]:
     """
     Execute an HTTP GET with limited exponential backoff on 429 / 503 errors.
     Returns (response_or_none, hit_rate_limit).
     Respects Retry-After header when short; aborts immediately if Retry-After
-    exceeds _MAX_HONORABLE_RETRY_AFTER so itinerary generation never stalls.
+    exceeds _MAX_HONORABLE_RETRY_AFTER so itinerary generation never stalls,
+    while recording the full Retry-After in _LAST_RETRY_AFTER_BY_URL.
     """
     hit_rate_limit = False
+    _LAST_RETRY_AFTER_BY_URL.pop(url, None)
     for attempt in range(1, _MAX_RETRIES + 1):
         try:
             async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT) as client:
@@ -120,13 +125,14 @@ async def _http_get_with_retry(url: str) -> tuple[httpx.Response | None, bool]:
                 if retry_after_raw:
                     try:
                         raw_wait = float(retry_after_raw)
+                        _LAST_RETRY_AFTER_BY_URL[url] = raw_wait
                     except ValueError:
                         raw_wait = None
 
                 if raw_wait is not None and raw_wait > _MAX_HONORABLE_RETRY_AFTER:
                     logger.warning(
                         "provider=open-meteo status=http_429 retry_after=%.1fs "
-                        "(exceeds %.1fs cap — failing fast)",
+                        "(exceeds %.1fs cap — failing fast and honoring cooldown)",
                         raw_wait, _MAX_HONORABLE_RETRY_AFTER,
                     )
                     return None, True
@@ -180,7 +186,7 @@ async def _http_get_with_retry(url: str) -> tuple[httpx.Response | None, bool]:
 
 
 _AVAILABLE_CACHE_TTL_SECONDS = 1800.0
-_UNAVAILABLE_CACHE_TTL_SECONDS = 60.0
+_UNAVAILABLE_CACHE_TTL_SECONDS = 120.0
 
 
 class WeatherService:
@@ -218,11 +224,14 @@ class WeatherService:
     def _is_rate_limited(self) -> bool:
         return time.monotonic() < self._rate_limited_until
 
-    def _mark_rate_limited(self) -> None:
-        self._rate_limited_until = time.monotonic() + _RATE_LIMIT_COOLDOWN_SECONDS
+    def _mark_rate_limited(self, retry_after_s: float | None = None) -> None:
+        cooldown = _RATE_LIMIT_COOLDOWN_SECONDS
+        if retry_after_s is not None and retry_after_s > 0:
+            cooldown = max(cooldown, min(float(retry_after_s), 3600.0))
+        self._rate_limited_until = max(self._rate_limited_until, time.monotonic() + cooldown)
         logger.warning(
             "provider=open-meteo cooldown_started=%.0fs (skipping further weather calls)",
-            _RATE_LIMIT_COOLDOWN_SECONDS,
+            cooldown,
         )
 
     # ------------------------------------------------------------------
@@ -274,7 +283,7 @@ class WeatherService:
                 )
                 resp, hit_429 = await _http_get_with_retry(url)
                 if hit_429:
-                    self._mark_rate_limited()
+                    self._mark_rate_limited(_LAST_RETRY_AFTER_BY_URL.pop(url, None))
                 if resp is not None and resp.status_code == 200:
                     data = resp.json()
                     current = data.get("current_weather", {})
@@ -390,7 +399,7 @@ class WeatherService:
             try:
                 resp, hit_429 = await _http_get_with_retry(url)
                 if hit_429:
-                    self._mark_rate_limited()
+                    self._mark_rate_limited(_LAST_RETRY_AFTER_BY_URL.pop(url, None))
                 if resp is None:
                     logger.warning(
                         "provider=open-meteo operation=range_forecast status=failed "
@@ -455,6 +464,10 @@ class WeatherService:
                     )
                     cache_key = f"{round(lat, 2)},{round(lon, 2)},{date_str}"
                     self._set_cached(cache_key, day_result, available=True)
+                    # Warm current-conditions cache key so downstream ContextEngine skips redundant HTTP calls
+                    cur_key = f"{round(lat, 2)},{round(lon, 2)}"
+                    if d == today or self._get_cached(cur_key) is None:
+                        self._set_cached(cur_key, day_result, available=True)
                     result[d] = day_result
 
                 for d in still_needed:
@@ -525,7 +538,7 @@ class WeatherService:
         try:
             resp, hit_429 = await _http_get_with_retry(url)
             if hit_429:
-                self._mark_rate_limited()
+                self._mark_rate_limited(_LAST_RETRY_AFTER_BY_URL.pop(url, None))
             if resp is not None and resp.status_code == 200:
                 data = resp.json()
                 daily = data.get("daily", {})

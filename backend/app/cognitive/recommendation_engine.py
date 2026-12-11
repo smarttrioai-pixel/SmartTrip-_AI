@@ -61,25 +61,35 @@ class RecommendationEngine:
         destination_lon: float | None = None,
         feature_weights: dict[str, float] | None = None,
         scpm_metadata=None,  # ModelMetadata | None — injected by PlanningEngine
+        weather_by_date: dict | None = None,
+        day_date=None,
     ) -> list[ScoredActivity]:
         """
-        Real scoring pipeline:
-        - budget_match: ratio of estimated_cost to daily_budget (real data)
-        - interest_match: keyword overlap against declared interests (real data)
-        - context: weather (real, Open-Meteo) + opening hours (real, Geoapify)
-        - personalization_score: derived from behavioral feature_weights (real data
-          from memory_behavioral Firestore doc, updated by user feedback)
-
-        destination_lat/lon should come from a real geocode of the trip's
-        destination — if unavailable, weather scoring is honestly marked
-        unavailable rather than defaulting to any specific location's weather.
-
-        feature_weights should come from MemoryContext.feature_weights, loaded
-        from memory_behavioral/{uid}. If None/empty, personalization_score
-        defaults to 0.5 (neutral — no personalization applied).
+        Real scoring pipeline. Resolves weather ONCE per batch/day (or reuses
+        `weather_by_date` from Stage 1 LiveContext) instead of hitting Open-Meteo
+        inside the per-activity loop.
         """
         scored: list[ScoredActivity] = []
         weights = feature_weights or {}
+
+        # Resolve single batch weather snapshot (reuse Stage 1 LiveContext if present)
+        prefetched_weather: dict | None = None
+        if weather_by_date:
+            snap = weather_by_date.get(day_date) if day_date is not None else None
+            if snap is None and weather_by_date:
+                snap = next(iter(weather_by_date.values()), None)
+            if snap is not None:
+                prefetched_weather = {
+                    "status": getattr(snap, "status", "unavailable"),
+                    "suitability_score": getattr(snap, "suitability_score", 0.5),
+                }
+        if prefetched_weather is None and destination_lat is not None and destination_lon is not None:
+            weather_svc = getattr(self._context, "_weather", None)
+            if weather_svc is not None and callable(getattr(weather_svc, "get_forecast", None)):
+                try:
+                    prefetched_weather = await weather_svc.get_forecast(destination_lat, destination_lon)
+                except Exception:
+                    prefetched_weather = {"status": "unavailable", "suitability_score": 0.5}
 
         # Initialise SCPM predictor once if model is active
         scpm_predictor = None
@@ -91,9 +101,14 @@ class RecommendationEngine:
                 logger.warning("SCPM_PREDICTOR_INIT_ERROR: %s", exc)
 
         for activity in activities:
-            context = await self._context.evaluate_context(
-                activity, lat=destination_lat, lon=destination_lon
-            )
+            if prefetched_weather is not None:
+                context = await self._context.evaluate_context(
+                    activity, lat=destination_lat, lon=destination_lon, weather_data=prefetched_weather
+                )
+            else:
+                context = await self._context.evaluate_context(
+                    activity, lat=destination_lat, lon=destination_lon
+                )
             b_match = self._score_budget_fit(activity, daily_budget_hint)
             i_match = self._score_interest_match(activity, preferences.interests)
 

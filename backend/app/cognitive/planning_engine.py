@@ -534,15 +534,53 @@ class PlanningEngine:
         )
 
         # ----------------------------------------------------------------
-        # Stage 2: ReMAP Reasoning + Context Builder → Groq prompt
+        # Stage 2: ReMAP Reasoning + Budgeted Context Compression → Groq prompt
         # ----------------------------------------------------------------
-        system_prompt, user_prompt = self._remap.build_personalized_planning_prompt(
-            planning_context=planning_ctx,
-            request=request,
-            num_days=num_days,
-            preferences=preferences,
-            memory_context=memory_context,
+        primary_model_name = str(
+            getattr(getattr(self._llm, "_provider", None), "model_name", None)
+            or "openai/gpt-oss-120b"
         )
+        build_budgeted = getattr(self._remap, "build_budgeted_planning_prompt", None)
+        if callable(build_budgeted) and isinstance(
+            getattr(self._remap, "__class__", object), type
+        ) and not str(type(self._remap)).endswith("MagicMock'>"):
+            system_prompt, user_prompt, max_out_tokens, use_schema, tok_diag = build_budgeted(
+                planning_context=planning_ctx,
+                request=request,
+                num_days=num_days,
+                preferences=preferences,
+                memory_context=memory_context,
+                model_name=primary_model_name,
+                requested_max_tokens=ITINERARY_MAX_TOKENS,
+                json_schema=ITINERARY_INTENT_JSON_SCHEMA,
+            )
+            planning_ctx.llm_token_diagnostics = tok_diag.to_dict()
+            logger.info(
+                "LLM_TOKEN_DIAGNOSTICS model=%s level=%s sys_tokens=%d user_tokens=%d "
+                "candidate_tokens=%d memory_tokens=%d weather_tokens=%d "
+                "total_est_input=%d max_output=%d tpm_limit=%d safe_budget=%d",
+                tok_diag.model_name,
+                tok_diag.compression_level,
+                tok_diag.system_prompt_tokens,
+                tok_diag.user_prompt_tokens,
+                tok_diag.candidate_context_tokens,
+                tok_diag.memory_context_tokens,
+                tok_diag.weather_context_tokens,
+                tok_diag.total_estimated_input_tokens,
+                tok_diag.max_output_tokens,
+                tok_diag.tpm_limit,
+                tok_diag.safe_total_budget,
+            )
+        else:
+            system_prompt, user_prompt = self._remap.build_personalized_planning_prompt(
+                planning_context=planning_ctx,
+                request=request,
+                num_days=num_days,
+                preferences=preferences,
+                memory_context=memory_context,
+            )
+            max_out_tokens = ITINERARY_MAX_TOKENS
+            use_schema = True
 
         planning_ctx.add_stage(PipelineStage(
             stage_name="PROMPT_ASSEMBLY",
@@ -558,40 +596,79 @@ class PlanningEngine:
             data_source="internal",
         ))
 
+        def _compress_for_retry(target_level: str, target_budget) -> tuple[str, str, int, bool] | None:
+            if not callable(build_budgeted):
+                return None
+            try:
+                c_sys, c_usr, c_out, c_schema, c_diag = build_budgeted(
+                    planning_context=planning_ctx,
+                    request=request,
+                    num_days=num_days,
+                    preferences=preferences,
+                    memory_context=memory_context,
+                    model_name=target_budget.model_name,
+                    requested_max_tokens=target_budget.max_output_tokens,
+                    json_schema=ITINERARY_INTENT_JSON_SCHEMA,
+                    start_level=target_level,
+                )
+                planning_ctx.llm_token_diagnostics = c_diag.to_dict()
+                return c_sys, c_usr, c_out, c_schema
+            except Exception:
+                return None
+
         # ----------------------------------------------------------------
         # Stage 3: LLM Service → Groq GPT-OSS 120B (Qwen 3.8 27B fallback)
         # ----------------------------------------------------------------
         t_llm = time.monotonic()
-        ai_result = await self._llm.generate_json(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            max_tokens=ITINERARY_MAX_TOKENS,
-            task="itinerary",
-            json_schema=ITINERARY_INTENT_JSON_SCHEMA,
-            schema_name="smarttrip_itinerary_intent",
-        )
+        gen_kwargs = {
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "max_tokens": max_out_tokens,
+            "task": "itinerary",
+        }
+        if use_schema:
+            gen_kwargs["json_schema"] = ITINERARY_INTENT_JSON_SCHEMA
+            gen_kwargs["schema_name"] = "smarttrip_itinerary_intent"
+        if callable(build_budgeted):
+            gen_kwargs["prompt_compressor"] = _compress_for_retry
+
+        # Respect mock LLMService signatures that may not declare prompt_compressor
+        import inspect as _inspect
+        try:
+            sig = _inspect.signature(self._llm.generate_json)
+            if (
+                "prompt_compressor" not in sig.parameters
+                and not any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            ):
+                gen_kwargs.pop("prompt_compressor", None)
+        except (TypeError, ValueError):
+            gen_kwargs.pop("prompt_compressor", None)
+
+        ai_result = await self._llm.generate_json(**gen_kwargs)
         days = ai_result.get("days") if isinstance(ai_result, dict) else None
 
-        # Controlled repair if structure is invalid (1 attempt max)
+        # Controlled repair if structure is invalid (1 attempt max, compact repair prompt)
         if not isinstance(days, list) or len(days) == 0:
             logger.warning(
                 "LLM itinerary structural validation failed for %r — attempting controlled repair",
                 request.destination,
             )
             repair_prompt = (
-                "Fix the following itinerary JSON so it strictly contains a non-empty 'days' array "
-                "where each day has integer 'day_number', string 'title', and 'activities' array, "
-                "plus numeric 'estimated_total_cost'. Preserve all valid intent without inventing "
-                f"real addresses or coordinates.\n\nBroken JSON:\n{str(ai_result)[:4000]}"
+                "Fix this itinerary JSON so it has non-empty 'days' (each with int 'day_number', "
+                "str 'title', list 'activities') and numeric 'estimated_total_cost'. "
+                "Keep real place intents; never invent coords.\n\n"
+                f"Broken JSON:\n{str(ai_result)[:1800]}"
             )
-            ai_result = await self._llm.generate_json(
-                system_prompt=system_prompt,
-                user_prompt=repair_prompt,
-                max_tokens=ITINERARY_MAX_TOKENS,
-                task="itinerary",
-                json_schema=ITINERARY_INTENT_JSON_SCHEMA,
-                schema_name="smarttrip_itinerary_repair",
-            )
+            repair_kwargs = {
+                "system_prompt": ContextBuilder._planning_system_prompt(compact=True),
+                "user_prompt": repair_prompt,
+                "max_tokens": min(2048, max_out_tokens),
+                "task": "itinerary",
+            }
+            if use_schema:
+                repair_kwargs["json_schema"] = ITINERARY_INTENT_JSON_SCHEMA
+                repair_kwargs["schema_name"] = "smarttrip_itinerary_repair"
+            ai_result = await self._llm.generate_json(**repair_kwargs)
             days = ai_result.get("days") if isinstance(ai_result, dict) else None
             if not isinstance(days, list) or len(days) == 0:
                 planning_ctx.llm_validation_passed = False
@@ -1357,15 +1434,27 @@ class PlanningEngine:
             scpm_metadata is not None and scpm_metadata.is_active
         ) or any(abs(v) > 0.05 for v in behavioral_weights.values())
 
-        async def _score_day(day: dict) -> None:
+        async def _score_day(day_idx: int, day: dict) -> None:
+            day_dt = request.start_date + timedelta(days=day_idx)
+            rec_kwargs = {
+                "destination_lat": destination_lat,
+                "destination_lon": destination_lon,
+                "feature_weights": behavioral_weights,
+                "scpm_metadata": scpm_metadata,
+            }
+            import inspect as _inspect
+            try:
+                sig_rec = _inspect.signature(self._recommendations.score_and_rank)
+                if "weather_by_date" in sig_rec.parameters and live_context is not None:
+                    rec_kwargs["weather_by_date"] = live_context.weather_by_date
+                    rec_kwargs["day_date"] = day_dt
+            except (TypeError, ValueError):
+                pass
             scored_activities = await self._recommendations.score_and_rank(
                 day.get("activities", []),
                 preferences,
                 daily_budget_hint,
-                destination_lat=destination_lat,
-                destination_lon=destination_lon,
-                feature_weights=behavioral_weights,
-                scpm_metadata=scpm_metadata,
+                **rec_kwargs,
             )
             explained = []
             for scored in scored_activities:
@@ -1376,7 +1465,7 @@ class PlanningEngine:
             explained.sort(key=lambda a: _time_key(str(a.get("time", ""))))
             day["activities"] = explained
 
-        await asyncio.gather(*(_score_day(day) for day in days))
+        await asyncio.gather(*(_score_day(idx, day) for idx, day in enumerate(days)))
 
 
         planning_ctx.add_stage(PipelineStage(

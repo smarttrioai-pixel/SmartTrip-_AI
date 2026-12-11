@@ -401,6 +401,7 @@ class CognitivePlanningContext:
     llm_fallback_used: bool = False
     llm_validation_passed: bool = True
     llm_tokens_used: int = 0
+    llm_token_diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def add_agent_output(self, output: AgentOutput) -> None:
         self.agent_outputs.append(output)
@@ -464,6 +465,7 @@ class CognitivePlanningContext:
                 "fallback_used": self.llm_fallback_used,
                 "validation_passed": self.llm_validation_passed,
                 "tokens_used": self.llm_tokens_used,
+                "token_diagnostics": self.llm_token_diagnostics,
             },
         }
 

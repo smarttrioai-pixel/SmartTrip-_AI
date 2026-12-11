@@ -28,8 +28,13 @@ import random
 import re
 import time
 from dataclasses import dataclass
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
+from app.core.token_budget import (
+    compute_safe_max_output_tokens,
+    estimate_messages_tokens,
+    get_budget_for_model,
+)
 from app.services.providers.base import BaseLLMProvider
 
 logger = logging.getLogger(__name__)
@@ -133,7 +138,19 @@ class _CircuitBreaker:
 _circuit_breaker = _CircuitBreaker()
 
 
+def _is_payload_too_large_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return (
+        "413" in text
+        or "payload too large" in text
+        or "request too large" in text
+        or "tpm limit exceeded" in text
+    )
+
+
 def _is_retryable_error(exc: Exception) -> bool:
+    if _is_payload_too_large_error(exc):
+        return False  # Never retry identical payload — handled via compression/fallback
     text = str(exc).lower()
     if any(p in text for p in _NON_FALLBACK_PHRASES):
         return False
@@ -251,13 +268,14 @@ class LLMService:
         task: str = "itinerary",
         json_schema: dict | None = None,
         schema_name: str = "smarttrip_response",
+        prompt_compressor: Callable | None = None,
     ) -> dict:
         """
         Generate and parse a JSON object response.
 
         Routes `task="itinerary"` to `openai/gpt-oss-120b` and `task="chat"` to
-        `openai/gpt-oss-20b`, with `qwen/qwen3.8-27b` fallback on transient/429 errors.
-        Performs a controlled local JSON repair if initial parse fails.
+        `openai/gpt-oss-20b`, with `qwen/qwen3.8-27b` fallback on transient/429
+        errors or unrecoverable 413 after context compression.
         """
         if _circuit_breaker.is_open():
             raise RuntimeError(
@@ -268,10 +286,18 @@ class LLMService:
         primary = self._select_provider(task)
         start = time.monotonic()
 
+        budget = get_budget_for_model(primary.model_name)
+        est_in = estimate_messages_tokens(
+            system_prompt, user_prompt,
+            json_schema=json_schema if budget.supports_json_schema else None,
+        )
+        effective_max_tokens = compute_safe_max_output_tokens(budget, est_in, max_tokens)
+
         extra_kwargs: dict = {}
         if json_schema is not None and _supports_kwarg(primary.generate_json, "json_schema"):
-            extra_kwargs["json_schema"] = json_schema
-            extra_kwargs["schema_name"] = schema_name
+            if budget.supports_json_schema and (est_in + effective_max_tokens) <= budget.safe_total_budget:
+                extra_kwargs["json_schema"] = json_schema
+                extra_kwargs["schema_name"] = schema_name
 
         cleaned = await self._execute_with_retry_and_fallback(
             "generate_json",
@@ -279,8 +305,9 @@ class LLMService:
             "generate_json",
             system_prompt,
             user_prompt,
+            prompt_compressor=prompt_compressor,
             temperature=temperature,
-            max_tokens=max_tokens,
+            max_tokens=effective_max_tokens,
             **extra_kwargs,
         )
 
@@ -389,20 +416,86 @@ class LLMService:
     # Internal: retry with jitter + controlled fallback + logging
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _shrink_payload_for_tpm(
+        cur_args: tuple,
+        cur_kwargs: dict,
+        model_name: str,
+        *,
+        level: str = "minimal",
+        prompt_compressor: Callable | None = None,
+    ) -> tuple[tuple, dict, bool]:
+        """
+        Compress prompt + clamp max_tokens + drop strict schema overhead after 413
+        or when switching to a tighter-TPM fallback model.
+        Returns (new_args, new_kwargs, reduced_bool).
+        """
+        budget = get_budget_for_model(model_name)
+        old_max = int(cur_kwargs.get("max_tokens", budget.max_output_tokens))
+        old_est = estimate_messages_tokens(
+            str(cur_args[0]) if len(cur_args) > 0 and isinstance(cur_args[0], str) else "",
+            str(cur_args[-1]) if cur_args and isinstance(cur_args[-1], str) else "",
+            json_schema=cur_kwargs.get("json_schema"),
+        ) + old_max
+
+        new_kwargs = dict(cur_kwargs)
+        # Drop verbose JSON schema on compression to reclaim ~220 TPM tokens cleanly
+        new_kwargs.pop("json_schema", None)
+        new_kwargs.pop("schema_name", None)
+
+        if prompt_compressor is not None and len(cur_args) == 2:
+            try:
+                compressed = prompt_compressor(level, budget)
+                if compressed is not None:
+                    c_sys, c_usr, c_out, _ = compressed
+                    new_args = (c_sys, c_usr)
+                    new_kwargs["max_tokens"] = min(c_out, max(budget.min_output_tokens, int(old_max * 0.8)))
+                    new_est = estimate_messages_tokens(c_sys, c_usr) + int(new_kwargs["max_tokens"])
+                    return new_args, new_kwargs, (new_est < old_est)
+            except Exception as exc:
+                logger.warning("Custom prompt_compressor failed: %s", exc)
+
+        # Generic compression fallback for 2-arg (system, user) or 3-arg (system, history, user)
+        new_args_list = list(cur_args)
+        if len(new_args_list) == 3 and isinstance(new_args_list[1], list):
+            # Trim older chat turns on 413
+            hist = new_args_list[1]
+            new_args_list[1] = hist[-3:] if len(hist) > 3 else hist[-1:]
+        if new_args_list and isinstance(new_args_list[-1], str):
+            usr = new_args_list[-1]
+            if len(usr) > 1800:
+                lines = usr.splitlines()
+                kept = lines[:max(6, int(len(lines) * 0.55))]
+                new_args_list[-1] = "\n".join(kept)[: max(900, int(len(usr) * 0.55))]
+
+        sys_p = str(new_args_list[0]) if new_args_list and isinstance(new_args_list[0], str) else ""
+        usr_p = str(new_args_list[-1]) if new_args_list and isinstance(new_args_list[-1], str) else ""
+        new_in = estimate_messages_tokens(sys_p, usr_p)
+        tightened_out = compute_safe_max_output_tokens(
+            budget,
+            new_in,
+            max(budget.min_output_tokens, int(old_max * 0.65)),
+        )
+        new_kwargs["max_tokens"] = tightened_out
+        new_est = new_in + tightened_out
+        return tuple(new_args_list), new_kwargs, (new_est < old_est)
+
     async def _execute_with_retry_and_fallback(
         self,
         operation: str,
         primary_provider: BaseLLMProvider,
         method_name: str,
         *args,
+        prompt_compressor: Callable | None = None,
         **kwargs,
     ):
         """
         Execute `getattr(provider, method_name)(*args, **kwargs)` with:
           1. Circuit-breaker check.
-          2. Exponential backoff + jitter on retryable transient errors (max _MAX_API_RETRIES).
-          3. Controlled fallback to `self._fallback_provider` ONLY when primary fails with
-             a retryable / rate-limit error (never for auth errors or invalid requests).
+          2. Exponential backoff + jitter on transient 429/5xx errors.
+          3. NEVER retry identical oversized HTTP 413 payloads — compress context
+             and clamp max_tokens first, then retry at most once before fallback.
+          4. Controlled fallback honoring the fallback model's own TPM budget.
         """
         if _circuit_breaker.is_open():
             raise RuntimeError(
@@ -411,7 +504,7 @@ class LLMService:
             )
 
         last_error: RuntimeError | None = None
-        prompt_len = _estimate_prompt_length(args)
+        cur_args = args
         primary_fn = getattr(primary_provider, method_name)
 
         # Strip provider-specific kwargs if a mock/alternate provider doesn't accept them
@@ -420,10 +513,12 @@ class LLMService:
             call_kwargs.pop("json_schema", None)
             call_kwargs.pop("schema_name", None)
 
+        compressed_413_attempts = 0
         for attempt in range(1, _MAX_API_RETRIES + 2):
             start = time.monotonic()
+            prompt_len = _estimate_prompt_length(cur_args)
             try:
-                result = await primary_fn(*args, **call_kwargs)
+                result = await primary_fn(*cur_args, **call_kwargs)
                 elapsed = time.monotonic() - start
                 _circuit_breaker.record_success()
                 self._record_meta(
@@ -448,11 +543,12 @@ class LLMService:
             except RuntimeError as exc:
                 elapsed = time.monotonic() - start
                 last_error = exc
+                is_413 = _is_payload_too_large_error(exc)
                 is_retryable = _is_retryable_error(exc)
 
                 logger.warning(
                     "%s failed (attempt %d/%d) | provider=%s model=%s "
-                    "latency=%.3fs retryable=%s error=%s",
+                    "latency=%.3fs retryable=%s payload_too_large=%s error=%s",
                     operation,
                     attempt,
                     _MAX_API_RETRIES + 1,
@@ -460,8 +556,33 @@ class LLMService:
                     primary_provider.model_name,
                     elapsed,
                     is_retryable,
+                    is_413,
                     exc,
                 )
+
+                # On HTTP 413 (TPM exceeded): compress context & reduce max_tokens instead of retrying identical payload
+                if is_413 and compressed_413_attempts < 1:
+                    comp_level = "compact" if compressed_413_attempts == 0 else "minimal"
+                    shrunk_args, shrunk_kwargs, reduced = self._shrink_payload_for_tpm(
+                        cur_args,
+                        call_kwargs,
+                        primary_provider.model_name,
+                        level=comp_level,
+                        prompt_compressor=prompt_compressor,
+                    )
+                    if reduced:
+                        compressed_413_attempts += 1
+                        cur_args = shrunk_args
+                        call_kwargs = shrunk_kwargs
+                        logger.info(
+                            "%s 413_adaptive_compression applied | model=%s new_prompt_chars=%d new_max_tokens=%s",
+                            operation,
+                            primary_provider.model_name,
+                            _estimate_prompt_length(cur_args),
+                            call_kwargs.get("max_tokens"),
+                        )
+                        continue
+                    break
 
                 if not is_retryable or attempt >= _MAX_API_RETRIES + 1:
                     break
@@ -472,7 +593,6 @@ class LLMService:
                     extracted = _extract_retry_after(str(exc))
                     if extracted is not None:
                         backoff = min(extracted, _MAX_RETRY_AFTER)
-                # Add jitter to prevent thundering herd retries
                 jitter = random.uniform(0.05, 0.45)
                 wait_seconds = min(backoff + jitter, _MAX_RETRY_AFTER)
                 logger.info(
@@ -481,31 +601,55 @@ class LLMService:
                 )
                 await asyncio.sleep(wait_seconds)
 
-        # Fallback path: ONLY if primary failed with a retryable error AND a distinct fallback exists
+        # Fallback path: ONLY if primary failed with retryable/429 OR 413 TPM exhaustion
         if (
             last_error is not None
-            and _is_retryable_error(last_error)
+            and (_is_retryable_error(last_error) or _is_payload_too_large_error(last_error))
             and self._fallback_provider is not None
             and self._fallback_provider.model_name != primary_provider.model_name
         ):
             fb = self._fallback_provider
             fb_fn = getattr(fb, method_name)
-            fb_kwargs = dict(kwargs)
-            # Strip strict json_schema if fallback doesn't support it or rely on json_object
+            fb_args = cur_args
+            fb_kwargs = dict(call_kwargs)
             if "json_schema" in fb_kwargs and not _supports_kwarg(fb_fn, "json_schema"):
                 fb_kwargs.pop("json_schema", None)
                 fb_kwargs.pop("schema_name", None)
 
+            # Fit request strictly inside fallback model's own TPM budget (never assume unlimited!)
+            fb_budget = get_budget_for_model(fb.model_name)
+            fb_est_in = estimate_messages_tokens(
+                str(fb_args[0]) if fb_args and isinstance(fb_args[0], str) else "",
+                str(fb_args[-1]) if fb_args and isinstance(fb_args[-1], str) else "",
+                json_schema=fb_kwargs.get("json_schema") if fb_budget.supports_json_schema else None,
+            )
+            if not fb_budget.supports_json_schema:
+                fb_kwargs.pop("json_schema", None)
+                fb_kwargs.pop("schema_name", None)
+            if "max_tokens" in fb_kwargs:
+                fb_kwargs["max_tokens"] = compute_safe_max_output_tokens(
+                    fb_budget, fb_est_in, int(fb_kwargs["max_tokens"])
+                )
+            if fb_est_in > fb_budget.max_input_tokens:
+                fb_args, fb_kwargs, _ = self._shrink_payload_for_tpm(
+                    fb_args,
+                    fb_kwargs,
+                    fb.model_name,
+                    level="minimal",
+                    prompt_compressor=prompt_compressor,
+                )
+
             logger.warning(
-                "%s switching to fallback model | primary=%s fallback=%s reason=%s",
+                "%s switching to fallback model | primary=%s fallback=%s fallback_tpm=%d reason=%s",
                 operation,
                 primary_provider.model_name,
                 fb.model_name,
+                fb_budget.tpm_limit,
                 last_error,
             )
             fb_start = time.monotonic()
             try:
-                result = await fb_fn(*args, **fb_kwargs)
+                result = await fb_fn(*fb_args, **fb_kwargs)
                 fb_elapsed = time.monotonic() - fb_start
                 _circuit_breaker.record_success()
                 self._record_meta(

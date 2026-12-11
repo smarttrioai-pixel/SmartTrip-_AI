@@ -88,11 +88,12 @@ class ReMAPEngine:
         num_days: int,
         preferences: UserPreferences,
         memory_context: MemoryContext | None = None,
+        compression_level: str = "normal",
     ) -> tuple[str, str]:
         """
         Combine User Query + Retrieved Memories + Cognitive Context +
-        Travel Constraints + Agent Outputs via ContextBuilder and record
-        the ReMAP reasoning stage in `planning_context`.
+        Travel Constraints + Agent Outputs via ContextBuilder without
+        duplicating sections, and record the ReMAP reasoning stage.
         """
         system_prompt, user_prompt = self._context_builder.build_planning_prompt_full(
             planning_context=planning_context,
@@ -100,39 +101,24 @@ class ReMAPEngine:
             num_days=num_days,
             preferences=preferences,
             memory_context=memory_context,
+            compression_level=compression_level,
         )
 
-        # Inject ReMAP personalized adaptation directives derived from agent outputs
+        # Add ONLY unique ReMAP personalization cues not already repeated by ContextBuilder
         adaptation_notes: list[str] = []
-        if planning_context.memory_preferences:
+        if planning_context.memory_preferences and compression_level == "normal":
             adaptation_notes.append(
-                f"Prioritize learned preferences: {', '.join(planning_context.memory_preferences[:5])}."
+                f"Prioritize memories: {', '.join(planning_context.memory_preferences[:3])}."
             )
         if getattr(preferences, "disliked_categories", None):
             adaptation_notes.append(
-                f"Strictly avoid disliked categories: {', '.join(preferences.disliked_categories[:5])}."
-            )
-        if getattr(planning_context, "candidate_attractions", None):
-            adaptation_notes.append(
-                f"Anchor each full day with 3-5 distinct verified attractions from the "
-                f"{len(planning_context.candidate_attractions)} pre-retrieved candidates, grouped by proximity."
-            )
-        if planning_context.budget_context:
-            adaptation_notes.append(
-                f"Align pace and venue tier with {planning_context.budget_context.tier} budget "
-                f"({planning_context.budget_context.daily_budget:.0f} {planning_context.currency}/day)."
-            )
-        if planning_context.weather_constraints:
-            adaptation_notes.append(
-                "Adapt indoor/outdoor sequencing to verified Open-Meteo conditions."
+                f"Strictly avoid: {', '.join(preferences.disliked_categories[:4])}."
             )
 
         if adaptation_notes:
             user_prompt = (
-                f"{user_prompt}\n\n"
-                "=== ReMAP PERSONALIZED REASONING DIRECTIVES ===\n"
-                + "\n".join(f"- {note}" for note in adaptation_notes)
-                + "\n=== END ReMAP DIRECTIVES ==="
+                f"{user_prompt}\n"
+                "ReMAP focus: " + " ".join(adaptation_notes)
             )
 
         planning_context.add_stage(
@@ -143,13 +129,67 @@ class ReMAPEngine:
                 summary=(
                     f"ReMAP combined query, {planning_context.memory_items} memories, "
                     f"{len(planning_context.agent_outputs)} agent outputs, and "
-                    f"{len(planning_context.all_constraints())} constraints."
+                    f"{len(planning_context.all_constraints())} constraints (level={compression_level})."
                 ),
                 items=len(adaptation_notes),
                 data_source="ReMAP+SCIF",
             )
         )
         return system_prompt, user_prompt
+
+    def build_budgeted_planning_prompt(
+        self,
+        *,
+        planning_context: CognitivePlanningContext,
+        request: GenerateItineraryRequest,
+        num_days: int,
+        preferences: UserPreferences,
+        memory_context: MemoryContext | None = None,
+        model_name: str = "openai/gpt-oss-120b",
+        requested_max_tokens: int = 3200,
+        json_schema: dict | None = None,
+        start_level: str = "normal",
+    ):
+        """Build token-budgeted SCIF + ReMAP prompt and return diagnostics."""
+        sys_p, usr_p, max_out, use_schema, diag = self._context_builder.build_planning_prompt_budgeted(
+            planning_context=planning_context,
+            request=request,
+            num_days=num_days,
+            preferences=preferences,
+            memory_context=memory_context,
+            model_name=model_name,
+            requested_max_tokens=requested_max_tokens,
+            json_schema=json_schema,
+            start_level=start_level,
+        )
+        adaptation_notes: list[str] = []
+        if planning_context.memory_preferences and diag.compression_level == "normal":
+            adaptation_notes.append(
+                f"Prioritize memories: {', '.join(planning_context.memory_preferences[:3])}."
+            )
+        if getattr(preferences, "disliked_categories", None):
+            adaptation_notes.append(
+                f"Strictly avoid: {', '.join(preferences.disliked_categories[:4])}."
+            )
+        if adaptation_notes:
+            usr_p = f"{usr_p}\nReMAP focus: " + " ".join(adaptation_notes)
+            diag.user_prompt_tokens = len(usr_p) // 4 + 1
+
+        planning_context.add_stage(
+            PipelineStage(
+                stage_name="REMAP_REASONING",
+                component="ReMAPEngine",
+                status="ok",
+                summary=(
+                    f"ReMAP+SCIF prompt ready ({diag.compression_level}): "
+                    f"est_in={diag.total_estimated_input_tokens}, max_out={max_out}, "
+                    f"model={diag.model_name}."
+                ),
+                items=len(adaptation_notes),
+                data_source="ReMAP+SCIF",
+            )
+        )
+        return sys_p, usr_p, max_out, use_schema, diag
 
     # ------------------------------------------------------------------
     # 2. Multi-turn Chat intent detection & personalized prompt builder

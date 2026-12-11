@@ -42,6 +42,7 @@ from typing import AsyncIterator
 
 from openai import AsyncOpenAI, APIStatusError, APITimeoutError, APIConnectionError
 
+from app.core.token_budget import estimate_messages_tokens, get_budget_for_model
 from app.services.providers.base import BaseLLMProvider
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,7 @@ _ERROR_MAP: dict[int, str] = {
     403: "Groq API access denied. The model or endpoint may require a different plan.",
     404: "Groq model not found. Check GROQ_ITINERARY_MODEL / GROQ_CHAT_MODEL / GROQ_FALLBACK_MODEL.",
     408: "Groq request timed out.",
+    413: "Groq payload too large (413, TPM limit exceeded). Prompt and max_tokens exceeded model TPM limit.",
     429: "Groq rate limit exceeded.",
     500: "Groq server error (500). The inference service is experiencing issues.",
     503: "Groq service unavailable (503). The model may be overloaded.",
@@ -171,6 +173,17 @@ class GroqProvider(BaseLLMProvider):
         messages = _build_messages(json_system_prompt, [], user_prompt)
         start = time.monotonic()
 
+        budget = get_budget_for_model(self._model)
+        est_input = estimate_messages_tokens(
+            json_system_prompt, user_prompt, json_schema=json_schema
+        )
+        logger.info(
+            "GROQ_PRE_CALL_TOKENS operation=generate_json model=%s est_input_tokens=%d "
+            "max_tokens=%d est_total_tokens=%d tpm_limit=%d safe_budget=%d",
+            self._model, est_input, max_tokens, est_input + max_tokens,
+            budget.tpm_limit, budget.safe_total_budget,
+        )
+
         # Qwen reasoning models accept reasoning_effort="none"; OpenAI GPT-OSS models
         # may reject "none" with 400/422. Try gracefully and strip if rejected.
         extra_kwargs: dict = {}
@@ -178,7 +191,7 @@ class GroqProvider(BaseLLMProvider):
             extra_kwargs["reasoning_effort"] = "none"
 
         response_formats: list[dict | None] = []
-        if json_schema is not None:
+        if json_schema is not None and budget.supports_json_schema:
             response_formats.append({
                 "type": "json_schema",
                 "json_schema": {
@@ -551,6 +564,23 @@ class GroqProvider(BaseLLMProvider):
                 f"retry_after={retry_after}s. "
                 f"remaining_tokens={headers.get('x-ratelimit-remaining-tokens', 'unknown')}. "
                 f"Model: {self._model}."
+            )
+
+        if status_code == 413:
+            raw_msg = str(getattr(exc, "message", "") or exc)
+            lim_m = re.search(r"Limit\s+(\d+)", raw_msg, re.I)
+            req_m = re.search(r"Requested\s+(\d+)", raw_msg, re.I)
+            logger.error(
+                "Groq 413 payload_too_large | model=%s latency=%.3fs tpm_limit=%s requested=%s",
+                self._model,
+                elapsed,
+                lim_m.group(1) if lim_m else "unknown",
+                req_m.group(1) if req_m else "unknown",
+            )
+            return RuntimeError(
+                f"Groq payload too large (413, TPM limit exceeded). Model: {self._model}. "
+                f"limit={lim_m.group(1) if lim_m else 'unknown'} "
+                f"requested={req_m.group(1) if req_m else 'unknown'}."
             )
 
         message = _ERROR_MAP.get(
