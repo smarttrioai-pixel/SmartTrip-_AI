@@ -131,6 +131,8 @@ export interface Trip {
   travelStyle: string;
   days: DayPlan[];
   estimatedTotalCost: number;
+  costEstimateStatus?: "estimated" | "approximate" | "unavailable";
+  costEstimateNote?: string | null;
   isSaved: boolean;
   // SCIF cognitive trace — present on newly generated trips, null on old ones
   cognitiveTrace: CognitiveTrace | null;

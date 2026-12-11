@@ -174,9 +174,15 @@ export function ItineraryView({ trip: initialTrip }: { trip: Trip }) {
               <MapPin className="h-3.5 w-3.5 shrink-0" />
               {numDays} day{numDays !== 1 ? "s" : ""}
             </span>
-            <span className="flex items-center gap-1 text-brand-600 dark:text-brand-400 font-medium">
+            <span
+              className="flex items-center gap-1 text-brand-600 dark:text-brand-400 font-medium"
+              title={trip.costEstimateNote ?? undefined}
+            >
               <Wallet className="h-3.5 w-3.5 shrink-0" />
-              Est. {(trip.estimatedTotalCost ?? 0).toLocaleString()} {trip.currency}
+              {trip.costEstimateStatus === "unavailable" ||
+              !(typeof trip.estimatedTotalCost === "number" && Number.isFinite(trip.estimatedTotalCost) && trip.estimatedTotalCost > 0)
+                ? "Cost estimate unavailable"
+                : `${trip.costEstimateStatus === "approximate" ? "Approx. est." : "Est."} ${trip.estimatedTotalCost.toLocaleString()} ${trip.currency}`}
               <span className="font-normal text-ink-400">
                 {" "}(budget {(trip.budget ?? 0).toLocaleString()})
               </span>

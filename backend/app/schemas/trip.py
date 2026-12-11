@@ -1,6 +1,7 @@
 from datetime import date
+import math
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class GenerateItineraryRequest(BaseModel):
@@ -126,10 +127,19 @@ class TripResponse(BaseModel):
     travel_style: str
     days: list[DayPlanResponse]
     estimated_total_cost: float
+    cost_estimate_status: str = "estimated"   # estimated | approximate | unavailable
+    cost_estimate_note: str | None = None
     is_saved: bool
     # Cognitive trace: non-sensitive summary of SCIF decisions and live context.
     # Null for trips generated before this feature was added (backward compatible).
     cognitive_trace: dict | None = None
+
+    @field_validator("estimated_total_cost")
+    @classmethod
+    def _validate_finite_cost(cls, v: float) -> float:
+        if not math.isfinite(v) or v < 0:
+            raise ValueError("estimated_total_cost must be a finite non-negative number.")
+        return v
 
 
 class SaveTripRequest(BaseModel):

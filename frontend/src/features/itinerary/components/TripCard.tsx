@@ -33,9 +33,15 @@ export function TripCard({ trip }: { trip: Trip }) {
       </div>
 
       {/* Cost */}
-      <p className="flex items-center gap-1 text-sm font-medium text-brand-600 dark:text-brand-400">
+      <p
+        className="flex items-center gap-1 text-sm font-medium text-brand-600 dark:text-brand-400"
+        title={trip.costEstimateNote ?? undefined}
+      >
         <Wallet className="h-3.5 w-3.5 shrink-0" />
-        {(trip.estimatedTotalCost ?? 0).toLocaleString()} {trip.currency}
+        {trip.costEstimateStatus === "unavailable" ||
+        !(typeof trip.estimatedTotalCost === "number" && Number.isFinite(trip.estimatedTotalCost) && trip.estimatedTotalCost > 0)
+          ? "Cost estimate unavailable"
+          : `${trip.costEstimateStatus === "approximate" ? "Approx. " : ""}${trip.estimatedTotalCost.toLocaleString()} ${trip.currency}`}
         <span className="ml-1 font-normal text-ink-400 dark:text-ink-500 text-xs">
           / {numDays} day{numDays !== 1 ? "s" : ""}
         </span>

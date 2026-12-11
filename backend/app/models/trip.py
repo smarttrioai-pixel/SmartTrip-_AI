@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from app.services.cost_estimator import calculate_trip_cost_estimate
+
 COLLECTION = "trips"
 
 
@@ -26,6 +28,8 @@ class Trip:
     travel_style: str
     days: list[dict]
     estimated_total_cost: float
+    cost_estimate_status: str = "estimated"
+    cost_estimate_note: str | None = None
     is_saved: bool = False
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -40,12 +44,21 @@ class Trip:
             "travel_style": self.travel_style,
             "days": self.days,
             "estimated_total_cost": self.estimated_total_cost,
+            "cost_estimate_status": self.cost_estimate_status,
+            "cost_estimate_note": self.cost_estimate_note,
             "is_saved": self.is_saved,
             "created_at": self.created_at,
         }
 
     @staticmethod
     def from_snapshot(doc_id: str, data: dict) -> "Trip":
+        days = data.get("days") or []
+        cost_res = calculate_trip_cost_estimate(
+            raw_estimated_cost=data.get("estimated_total_cost"),
+            days=days,
+            budget=data.get("budget"),
+        )
+        raw_status = data.get("cost_estimate_status")
         return Trip(
             id=doc_id,
             user_id=data["user_id"],
@@ -55,8 +68,10 @@ class Trip:
             budget=data["budget"],
             currency=data["currency"],
             travel_style=data["travel_style"],
-            days=data["days"],
-            estimated_total_cost=data["estimated_total_cost"],
+            days=days,
+            estimated_total_cost=cost_res.estimated_total_cost,
+            cost_estimate_status=raw_status if raw_status in ("estimated", "approximate", "unavailable") else cost_res.status,
+            cost_estimate_note=data.get("cost_estimate_note") or cost_res.note,
             is_saved=data.get("is_saved", False),
             created_at=data.get("created_at", datetime.now(timezone.utc)),
         )

@@ -19,6 +19,7 @@ from app.cognitive.planning_engine import PlanningEngine
 from app.core.config import get_settings
 from app.repositories.trip_repository import TripRepository
 from app.schemas.trip import GenerateItineraryRequest, TripResponse
+from app.services.cost_estimator import calculate_trip_cost_estimate, sanitize_finite_cost
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,70 @@ class TripPlannerService:
             sum(len(d.get("activities", [])) for d in plan.days),
         )
 
+        # Guarantee finite non-negative estimated_total_cost BEFORE Pydantic validation or Firestore persistence
+        raw_plan_cost = getattr(plan, "estimated_total_cost", None)
+        plan_status = getattr(plan, "cost_estimate_status", None)
+        plan_note = getattr(plan, "cost_estimate_note", None)
+        valid_plan_cost = sanitize_finite_cost(raw_plan_cost)
+        if valid_plan_cost is not None and valid_plan_cost > 0.0:
+            safe_cost = valid_plan_cost
+            safe_status = plan_status if plan_status in ("estimated", "approximate", "unavailable") else "estimated"
+            safe_note = plan_note if isinstance(plan_note, str) else None
+        else:
+            cost_res = calculate_trip_cost_estimate(
+                raw_estimated_cost=raw_plan_cost,
+                days=plan.days,
+                budget=request.budget,
+                num_days=num_days,
+            )
+            safe_cost = cost_res.estimated_total_cost
+            safe_status = cost_res.status
+            safe_note = cost_res.note
+
+        # Build non-sensitive cognitive trace for response
+        cognitive_trace: dict | None = None
+        if getattr(plan, "cognitive_context", None) is not None:
+            cognitive_trace = plan.cognitive_context.to_trace_dict()
+
+        # Pre-validate response DTO BEFORE saving to Firestore so corrupt payloads never persist
+        try:
+            TripResponse(
+                id="pre_persist_validation",
+                destination=request.destination,
+                start_date=request.start_date.isoformat(),
+                end_date=request.end_date.isoformat(),
+                budget=request.budget,
+                currency=request.currency,
+                travel_style=request.travel_style,
+                days=plan.days,
+                estimated_total_cost=safe_cost,
+                cost_estimate_status=safe_status,
+                cost_estimate_note=safe_note,
+                is_saved=False,
+                cognitive_trace=cognitive_trace,
+            )
+        except ValidationError as exc:
+            logger.error(
+                "TRIP_RESPONSE_VALIDATION_FAILED destination=%r errors=%d detail=%s",
+                request.destination, exc.error_count(), exc.json(indent=2),
+            )
+            for day_idx, day in enumerate(plan.days):
+                for act_idx, act in enumerate(day.get("activities", [])):
+                    missing = [
+                        f for f in ("title", "description", "location")
+                        if not act.get(f)
+                    ]
+                    if missing:
+                        logger.error(
+                            "MISSING_FIELDS day=%d activity=%d missing=%s keys_present=%s",
+                            day_idx, act_idx, missing, list(act.keys()),
+                        )
+            raise RuntimeError(
+                f"Itinerary response failed schema validation for "
+                f"'{request.destination}': {exc.error_count()} errors. "
+                f"Check server logs for detail."
+            ) from exc
+
         trip = await self._trips.create(
             {
                 "user_id": user_id,
@@ -90,14 +155,15 @@ class TripPlannerService:
                 "currency": request.currency,
                 "travel_style": request.travel_style,
                 "days": plan.days,
-                "estimated_total_cost": plan.estimated_total_cost,
+                "estimated_total_cost": safe_cost,
+                "cost_estimate_status": safe_status,
+                "cost_estimate_note": safe_note,
             }
         )
 
-        # Build non-sensitive cognitive trace for response
-        cognitive_trace: dict | None = None
-        if plan.cognitive_context is not None:
-            cognitive_trace = plan.cognitive_context.to_trace_dict()
+        trip_cost = sanitize_finite_cost(getattr(trip, "estimated_total_cost", None))
+        if trip_cost is None:
+            trip_cost = safe_cost
 
         try:
             return TripResponse(
@@ -109,32 +175,17 @@ class TripPlannerService:
                 currency=trip.currency,
                 travel_style=trip.travel_style,
                 days=trip.days,
-                estimated_total_cost=trip.estimated_total_cost,
+                estimated_total_cost=trip_cost,
+                cost_estimate_status=getattr(trip, "cost_estimate_status", safe_status) or safe_status,
+                cost_estimate_note=getattr(trip, "cost_estimate_note", safe_note),
                 is_saved=trip.is_saved,
                 cognitive_trace=cognitive_trace,
             )
         except ValidationError as exc:
-            # Log the exact activity structures that failed validation so we
-            # can diagnose schema drift without guessing. This should never
-            # happen after the normalization fix but is a safety net.
             logger.error(
-                "TRIP_RESPONSE_VALIDATION_FAILED destination=%r errors=%d "
-                "detail=%s",
+                "TRIP_RESPONSE_VALIDATION_FAILED destination=%r errors=%d detail=%s",
                 request.destination, exc.error_count(), exc.json(indent=2),
             )
-            # Surface each day's activities for debugging
-            for day_idx, day in enumerate(plan.days):
-                for act_idx, act in enumerate(day.get("activities", [])):
-                    missing = [
-                        f for f in ("title", "description", "location")
-                        if not act.get(f)
-                    ]
-                    if missing:
-                        logger.error(
-                            "MISSING_FIELDS day=%d activity=%d missing=%s "
-                            "keys_present=%s",
-                            day_idx, act_idx, missing, list(act.keys()),
-                        )
             raise RuntimeError(
                 f"Itinerary response failed schema validation for "
                 f"'{request.destination}': {exc.error_count()} errors. "
@@ -145,21 +196,31 @@ class TripPlannerService:
 
     async def list_trips(self, user_id: str, *, saved_only: bool = False) -> list[TripResponse]:
         trips = await self._trips.list_for_user(user_id, saved_only=saved_only)
-        return [
-            TripResponse(
-                id=t.id,
-                destination=t.destination,
-                start_date=t.start_date,
-                end_date=t.end_date,
-                budget=t.budget,
-                currency=t.currency,
-                travel_style=t.travel_style,
-                days=t.days,
-                estimated_total_cost=t.estimated_total_cost,
-                is_saved=t.is_saved,
+        responses: list[TripResponse] = []
+        for t in trips:
+            cost_res = calculate_trip_cost_estimate(
+                raw_estimated_cost=getattr(t, "estimated_total_cost", None),
+                days=getattr(t, "days", None),
+                budget=getattr(t, "budget", None),
             )
-            for t in trips
-        ]
+            raw_status = getattr(t, "cost_estimate_status", None)
+            responses.append(
+                TripResponse(
+                    id=t.id,
+                    destination=t.destination,
+                    start_date=t.start_date,
+                    end_date=t.end_date,
+                    budget=t.budget,
+                    currency=t.currency,
+                    travel_style=t.travel_style,
+                    days=t.days,
+                    estimated_total_cost=cost_res.estimated_total_cost,
+                    cost_estimate_status=raw_status if raw_status in ("estimated", "approximate", "unavailable") else cost_res.status,
+                    cost_estimate_note=getattr(t, "cost_estimate_note", None) or cost_res.note,
+                    is_saved=t.is_saved,
+                )
+            )
+        return responses
 
     async def set_saved(self, user_id: str, trip_id: str, is_saved: bool) -> None:
         await self._trips.set_saved(trip_id, is_saved)

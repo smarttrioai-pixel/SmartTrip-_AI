@@ -158,6 +158,13 @@ async def get_trip(
     trip = await trip_repo.get_by_id(trip_id)
     if trip is None or trip.user_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trip not found.")
+    from app.services.cost_estimator import calculate_trip_cost_estimate
+    cost_res = calculate_trip_cost_estimate(
+        raw_estimated_cost=getattr(trip, "estimated_total_cost", None),
+        days=getattr(trip, "days", None),
+        budget=getattr(trip, "budget", None),
+    )
+    raw_status = getattr(trip, "cost_estimate_status", None)
     return TripResponse(
         id=trip.id,
         destination=trip.destination,
@@ -167,7 +174,9 @@ async def get_trip(
         currency=trip.currency,
         travel_style=trip.travel_style,
         days=trip.days,
-        estimated_total_cost=trip.estimated_total_cost,
+        estimated_total_cost=cost_res.estimated_total_cost,
+        cost_estimate_status=raw_status if raw_status in ("estimated", "approximate", "unavailable") else cost_res.status,
+        cost_estimate_note=getattr(trip, "cost_estimate_note", None) or cost_res.note,
         is_saved=trip.is_saved,
     )
 

@@ -112,6 +112,8 @@ export interface TripDto {
   travel_style: string;
   days: DayPlanDto[];
   estimated_total_cost: number;
+  cost_estimate_status?: "estimated" | "approximate" | "unavailable";
+  cost_estimate_note?: string | null;
   is_saved: boolean;
   cognitive_trace?: CognitiveTrace | null;
 }
@@ -162,6 +164,10 @@ function toPlaceEnrichment(dto: PlaceEnrichmentDto): PlaceEnrichmentInline {
 }
 
 export function toTrip(dto: TripDto): Trip {
+  const numericCost =
+    typeof dto.estimated_total_cost === "number" && Number.isFinite(dto.estimated_total_cost)
+      ? dto.estimated_total_cost
+      : 0;
   return {
     id: dto.id,
     destination: dto.destination,
@@ -170,7 +176,9 @@ export function toTrip(dto: TripDto): Trip {
     budget: dto.budget,
     currency: dto.currency,
     travelStyle: dto.travel_style,
-    estimatedTotalCost: dto.estimated_total_cost,
+    estimatedTotalCost: numericCost,
+    costEstimateStatus: dto.cost_estimate_status ?? (numericCost > 0 ? "estimated" : "unavailable"),
+    costEstimateNote: dto.cost_estimate_note ?? null,
     isSaved: dto.is_saved,
     cognitiveTrace: dto.cognitive_trace ?? null,
     days: dto.days.map((day) => ({

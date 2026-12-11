@@ -124,6 +124,7 @@ from app.services.context_builder import (
     TRIP_STRUCTURE_JSON_SCHEMA,
     build_candidate_alias_map,
 )
+from app.services.cost_estimator import calculate_trip_cost_estimate, sanitize_finite_cost
 from app.services.itinerary_validator import normalize_days, sort_activities_in_days, _time_key
 from app.services.llm_service import LLMService
 from app.services.place_enrichment_service import PlaceEnrichmentService
@@ -699,6 +700,8 @@ class RawPlan:
     days: list[dict]
     estimated_total_cost: float
     risk_score: float
+    cost_estimate_status: str = "estimated"
+    cost_estimate_note: str | None = None
     cognitive_context: CognitiveContext | None = None
     scif_decisions: list[CognitiveDecision] = field(default_factory=list)
 
@@ -1119,7 +1122,12 @@ class PlanningEngine:
                     )
 
                 days = [validated_days[d] for d in range(1, num_days + 1)]
-                ai_result = {"days": days, "estimated_total_cost": None}
+                stage_a_cost = (
+                    stage_a_result.get("estimated_total_cost")
+                    if isinstance(stage_a_result, dict)
+                    else None
+                )
+                ai_result = {"days": days, "estimated_total_cost": stage_a_cost}
 
                 if isinstance(planning_ctx.llm_token_diagnostics, dict):
                     stage_a_in = int(planning_ctx.llm_token_diagnostics.get("total_estimated_input_tokens") or 0)
@@ -2009,7 +2017,41 @@ class PlanningEngine:
             planning_context=planning_ctx,  # attach full SCIF pipeline context
         )
 
-        est_cost = ai_result.get("estimated_total_cost", request.budget)
+        raw_est_cost = ai_result.get("estimated_total_cost") if isinstance(ai_result, dict) else None
+        try:
+            cost_res = calculate_trip_cost_estimate(
+                raw_estimated_cost=raw_est_cost,
+                days=days,
+                budget=request.budget,
+                num_days=num_days,
+                budget_context=planning_ctx.budget_context,
+            )
+        except Exception as cost_exc:
+            logger.warning(
+                "Cost estimation failed for destination=%r (using safe fallback): %s",
+                request.destination, cost_exc,
+            )
+            valid_b = sanitize_finite_cost(request.budget)
+            if valid_b is not None and valid_b > 0.0 and days:
+                from app.services.cost_estimator import CostEstimateResult
+                cost_res = CostEstimateResult(
+                    estimated_total_cost=round(valid_b * 0.85, 2),
+                    status="approximate",
+                    source="budget_emergency_fallback",
+                    note="Approximate estimate based on trip budget (cost calculation fallback).",
+                )
+            else:
+                from app.services.cost_estimator import CostEstimateResult
+                cost_res = CostEstimateResult(
+                    estimated_total_cost=0.0,
+                    status="unavailable",
+                    source="unavailable",
+                    note="Cost estimate unavailable due to a calculation error.",
+                )
+
+        est_cost = cost_res.estimated_total_cost
+        cost_estimate_status = cost_res.status
+        cost_estimate_note = cost_res.note
 
         # ----------------------------------------------------------------
         # Stage 9: SCIF Cognitive Scoring + Explainability
@@ -2107,6 +2149,8 @@ class PlanningEngine:
             days=days,
             estimated_total_cost=est_cost,
             risk_score=risk_score,
+            cost_estimate_status=cost_estimate_status,
+            cost_estimate_note=cost_estimate_note,
             cognitive_context=cognitive_ctx,
             scif_decisions=all_decisions,
         )
