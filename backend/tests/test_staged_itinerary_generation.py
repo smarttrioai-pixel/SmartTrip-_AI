@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import date, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -26,7 +27,7 @@ from app.cognitive.remap_engine import ReMAPEngine
 from app.cognitive.tourist_ranker import TouristRanker
 from app.services.providers.base import BaseLLMProvider
 from app.services.providers.groq_provider import _is_json_complete
-from app.core.token_budget import get_budget_for_operation
+from app.core.token_budget import can_fallback_fit_budget, get_budget_for_model, get_budget_for_operation
 from app.integrations.place_provider import PlaceCandidate
 from app.schemas.trip import GenerateItineraryRequest
 from app.services.context_builder import (
@@ -463,13 +464,25 @@ async def test_staged_itinerary_generation_1_to_5_days(num_days: int):
 def test_operation_specific_token_budgets():
     struct_b = get_budget_for_operation("openai/gpt-oss-120b", "trip_structure")
     daily_b = get_budget_for_operation("openai/gpt-oss-120b", "daily_itinerary")
+    rest_b = get_budget_for_operation("openai/gpt-oss-120b", "restaurant_selection")
+    desc_b = get_budget_for_operation("openai/gpt-oss-120b", "activity_description")
+    asm_b = get_budget_for_operation("openai/gpt-oss-120b", "itinerary_assembly")
+    chat_b = get_budget_for_operation("openai/gpt-oss-20b", "chat")
     qwen_b = get_budget_for_operation("qwen/qwen3.8-27b", "daily_itinerary")
 
-    assert struct_b.max_output_tokens <= 900
-    assert daily_b.max_output_tokens <= 1400
+    assert struct_b.max_output_tokens == 1800  # fixed from 900
+    assert daily_b.max_output_tokens == 2400
+    assert rest_b.max_output_tokens == 1000
+    assert desc_b.max_output_tokens == 800
+    assert asm_b.max_output_tokens == 1600
+    assert chat_b.max_output_tokens == 1200
+
+    # Clearly separate context window, max_output, and TPM limit
     assert daily_b.tpm_limit == 8000
+    assert daily_b.context_window == 131072
     assert qwen_b.tpm_limit == 6000
     assert qwen_b.safe_total_budget == 5100
+    assert qwen_b.context_window == 32768
     assert qwen_b.max_input_tokens < daily_b.max_input_tokens
 
 
@@ -496,8 +509,8 @@ async def test_truncation_finish_reason_length_uses_concise_recovery_not_3x_iden
     compressor_calls = []
 
     def _compress(level, budget):
-        compressor_calls.append(level)
-        return ("compact sys", f"compact prompt ({level})", 1000, False)
+        compressor_calls.append((level, budget.max_output_tokens))
+        return ("compact sys", f"compact prompt ({level})", budget.max_output_tokens, False)
 
     res = await llm.generate_json(
         "sys",
@@ -505,16 +518,50 @@ async def test_truncation_finish_reason_length_uses_concise_recovery_not_3x_iden
         max_tokens=1400,
         task="itinerary",
         operation="daily_itinerary",
+        stage_name="STAGE_B_DAY_1",
         json_schema=DAILY_ITINERARY_JSON_SCHEMA,
         prompt_compressor=_compress,
     )
     assert res["day_number"] == 1
     assert len(calls) == 2
-    # Must NOT retry identical oversized payload
+    # Must NOT retry identical payload or identical max_tokens!
     assert calls[0][0] != calls[1][0]
-    # Second call used compressed max_tokens and dropped strict schema
-    assert calls[1][1] <= 1000
+    assert calls[1][1] > calls[0][1]
     assert calls[1][2] is False
+    assert fallback.generate_json.await_count == 0
+    assert llm.last_execution_meta.retry_reason == "output_truncation_finish_reason_length"
+    assert llm.last_execution_meta.stage_name == "STAGE_B_DAY_1"
+
+
+@pytest.mark.asyncio
+async def test_900_token_truncation_expands_output_budget_instead_of_repeating_900():
+    seen_max_tokens: list[int] = []
+
+    def _fail_900(sys_p, usr_p, **kwargs):
+        seen_max_tokens.append(kwargs.get("max_tokens"))
+        if kwargs.get("max_tokens", 0) <= 900:
+            raise RuntimeError(
+                "The model output was truncated because the completion token limit was reached "
+                "(finish_reason='length', model=openai/gpt-oss-120b, max_tokens=900)."
+            )
+        return {"days": [{"day_number": 1, "theme": "Coast", "cluster_id": "c0", "attraction_ids": ["A1"], "meal_focus": []}]}
+
+    primary = _make_mock_provider("openai/gpt-oss-120b", _fail_900)
+    fallback = _make_mock_provider("qwen/qwen3.8-27b", lambda *a, **k: {})
+    llm = LLMService(provider=primary, fallback_provider=fallback)
+
+    res = await llm.generate_json(
+        "sys",
+        "plan vizag structure",
+        max_tokens=900,
+        task="itinerary",
+        operation="trip_structure",
+        stage_name="STAGE_A_TRIP_STRUCTURE",
+    )
+    assert len(res["days"]) == 1
+    assert seen_max_tokens[0] == 900
+    assert len(seen_max_tokens) == 2
+    assert seen_max_tokens[1] > 900
     assert fallback.generate_json.await_count == 0
 
 
@@ -542,15 +589,133 @@ async def test_truncation_exhausted_on_primary_falls_back_to_qwen_with_model_bud
         max_tokens=1400,
         task="itinerary",
         operation="daily_itinerary",
-        prompt_compressor=lambda lvl, b: ("csys", f"cuser_{lvl}", min(1100, b.max_output_tokens), False),
+        prompt_compressor=lambda lvl, b: ("csys", f"cuser_{lvl}", b.max_output_tokens, False),
     )
     assert res["title"] == "Qwen Day 1"
-    assert len(primary_calls) == 2  # initial + 1 concise recovery attempt
+    assert len(primary_calls) == 2
+    assert primary_calls[1] > primary_calls[0]
     assert len(fallback_calls) == 1
-    # Qwen budget respected
-    assert fallback_calls[0] <= 1200
+    # Qwen budget stays strictly inside safe_total_budget (5100)
+    assert fallback_calls[0] <= 5100
     assert llm.last_execution_meta.fallback_used is True
     assert llm.last_execution_meta.model == "qwen/qwen3.8-27b"
+    assert llm.last_execution_meta.fallback_model == "qwen/qwen3.8-27b"
+
+
+def test_fallback_budget_guard_rejects_over_tpm_qwen_requests():
+    qwen_budget = get_budget_for_model("qwen/qwen3.8-27b")
+    ok, alloc, reason = can_fallback_fit_budget(qwen_budget, estimated_input_tokens=1000, required_output_tokens=2000)
+    assert ok is True
+    assert alloc >= 2000
+    assert alloc + 1000 <= qwen_budget.safe_total_budget
+
+    # Input tokens leave < min_output_tokens inside Qwen 5100 safe TPM budget -> rejected!
+    ok_fail, _, reason_fail = can_fallback_fit_budget(qwen_budget, estimated_input_tokens=4800, required_output_tokens=1500)
+    assert ok_fail is False
+    assert "insufficient_fallback_tpm_headroom" in reason_fail
+
+
+@pytest.mark.asyncio
+async def test_stage_b_day_split_recovery_preserves_validated_days():
+    attr_list, rest_list = _vizag_candidate_pool()
+    base_responder = _staged_llm_responder(attr_list, rest_list, num_days=3)
+    call_log: list[str] = []
+
+    def _split_day2(system_prompt, user_prompt, **kwargs):
+        import re
+        m = re.search(r"\|\s*Day\s+(\d+)\s+\(", user_prompt)
+        if m is None:
+            call_log.append("stage_a")
+            return base_responder(system_prompt, user_prompt, **kwargs)
+        d = int(m.group(1))
+        if "MORNING + LUNCH only" in system_prompt:
+            call_log.append(f"day_{d}_morning")
+            return json.dumps({
+                "day_number": d,
+                "title": f"Day {d} Split Recovery",
+                "activities": [
+                    {"name": "Sairam Parlour", "category": "meal", "meal_type": "breakfast", "start_time": "08:30", "end_time": "09:15", "description": "Breakfast.", "candidate_id": "R1"},
+                    {"name": "TU-142 Aircraft Museum", "category": "culture", "start_time": "10:00", "end_time": "11:30", "description": "Aircraft museum.", "candidate_id": "A4"},
+                    {"name": "Dharani Restaurant", "category": "meal", "meal_type": "lunch", "start_time": "13:00", "end_time": "14:00", "description": "Lunch.", "candidate_id": "R2"},
+                ],
+            })
+        if "AFTERNOON + DINNER only" in system_prompt:
+            call_log.append(f"day_{d}_afternoon")
+            return json.dumps({
+                "day_number": d,
+                "title": f"Day {d} Split Recovery",
+                "activities": [
+                    {"name": "Rushikonda Beach", "category": "nature", "start_time": "15:30", "end_time": "17:00", "description": "Beach visit.", "candidate_id": "A5"},
+                    {"name": "Sea Inn Coastal Kitchen", "category": "meal", "meal_type": "dinner", "start_time": "19:30", "end_time": "20:30", "description": "Dinner.", "candidate_id": "R3"},
+                ],
+            })
+        call_log.append(f"day_{d}_full")
+        if d == 2:
+            raise RuntimeError("finish_reason='length'")
+        return base_responder(system_prompt, user_prompt, **kwargs)
+
+    prov = _make_mock_provider("openai/gpt-oss-120b", _split_day2)
+    llm = LLMService(provider=prov)
+    engine = _build_staged_engine(llm_service=llm, attractions=attr_list, restaurants=rest_list)
+
+    plan = await engine.generate_plan(
+        "user-split",
+        GenerateItineraryRequest(
+            destination="Visakhapatnam",
+            start_date=date(2026, 6, 1),
+            end_date=date(2026, 6, 3),
+            budget=20000.0,
+            travelers=2,
+        ),
+    )
+    assert len(plan.days) == 3
+    # Day 1 and Day 3 never regenerated; ONLY Day 2 split into morning + afternoon
+    assert call_log.count("day_1_full") == 1
+    assert call_log.count("day_3_full") == 1
+    assert "day_2_morning" in call_log and "day_2_afternoon" in call_log
+
+
+@pytest.mark.asyncio
+async def test_groq_provider_passes_low_reasoning_effort_for_gpt_oss():
+    from app.services.providers.groq_provider import GroqProvider
+    gp = GroqProvider(api_key="test_key", model="openai/gpt-oss-120b")
+    recorded_kwargs = {}
+
+    async def _fake_create(**kwargs):
+        recorded_kwargs.update(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content='{"ok": true}'))],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+        )
+
+    gp._client = MagicMock()
+    gp._client.chat.completions.create = AsyncMock(side_effect=_fake_create)
+    out = await gp.generate_json("sys", "usr", max_tokens=1800)
+    assert out == '{"ok": true}'
+    assert recorded_kwargs.get("reasoning_effort") == "low"
+    assert gp.last_finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+async def test_fallback_model_output_truncation_raises_clean_error_no_partial_save():
+    def _always_trunc(*args, **kwargs):
+        raise RuntimeError("Output truncated: finish_reason='length'")
+
+    primary = _make_mock_provider("openai/gpt-oss-120b", _always_trunc)
+    fallback = _make_mock_provider("qwen/qwen3.8-27b", _always_trunc)
+    llm = LLMService(provider=primary, fallback_provider=fallback)
+
+    with pytest.raises(RuntimeError, match="length"):
+        await llm.generate_json(
+            "sys",
+            "usr",
+            max_tokens=1800,
+            task="itinerary",
+            operation="trip_structure",
+            stage_name="STAGE_A_TRIP_STRUCTURE",
+        )
+    assert primary.generate_json.await_count == 2
+    assert fallback.generate_json.await_count == 1
 
 
 @pytest.mark.asyncio

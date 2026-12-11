@@ -533,11 +533,12 @@ async def _call_llm_generate_json(llm_service, **kwargs):
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         )
         if not has_var_kw:
-            for opt_key in ("operation", "prompt_compressor", "json_schema", "schema_name"):
+            for opt_key in ("operation", "stage_name", "prompt_compressor", "json_schema", "schema_name"):
                 if opt_key not in sig.parameters:
                     call_kwargs.pop(opt_key, None)
     except (TypeError, ValueError):
         call_kwargs.pop("operation", None)
+        call_kwargs.pop("stage_name", None)
         call_kwargs.pop("prompt_compressor", None)
     return await llm_service.generate_json(**call_kwargs)
 
@@ -858,6 +859,7 @@ class PlanningEngine:
 
             def _compress_stage_a(target_level: str, target_budget) -> tuple[str, str, int, bool] | None:
                 try:
+                    is_concise = target_level == "concise_retry"
                     c_sys, c_usr, c_out, c_schema, c_diag = self._remap.build_stage_a_structure_prompt(
                         planning_context=planning_ctx,
                         request=request,
@@ -865,7 +867,9 @@ class PlanningEngine:
                         preferences=preferences,
                         candidate_aliases=candidate_aliases,
                         model_name=target_budget.model_name,
-                        compression_level=target_level,
+                        compression_level="compact" if is_concise else target_level,
+                        concise_retry=is_concise,
+                        override_max_tokens=getattr(target_budget, "max_output_tokens", None),
                     )
                     if isinstance(planning_ctx.llm_token_diagnostics, dict):
                         planning_ctx.llm_token_diagnostics["stage_a"] = c_diag.to_dict()
@@ -879,6 +883,7 @@ class PlanningEngine:
                 "max_tokens": max_a,
                 "task": "itinerary",
                 "operation": "trip_structure",
+                "stage_name": "STAGE_A_TRIP_STRUCTURE",
                 "prompt_compressor": _compress_stage_a,
             }
             if schema_a:
@@ -973,8 +978,9 @@ class PlanningEngine:
                                         candidate_aliases=candidate_aliases,
                                         exclude_candidate_ids=sorted(used_aliases) if used_aliases else None,
                                         model_name=target_budget.model_name,
-                                        compression_level=target_level,
+                                        compression_level="compact" if target_level == "concise_retry" else target_level,
                                         concise_retry=True,
+                                        override_max_tokens=getattr(target_budget, "max_output_tokens", None),
                                     )
                                     return c_sys, c_usr, c_out, c_schema
                                 except Exception:
@@ -986,6 +992,7 @@ class PlanningEngine:
                                 "max_tokens": max_b,
                                 "task": "itinerary",
                                 "operation": "daily_itinerary",
+                                "stage_name": f"STAGE_B_DAY_{d_num}",
                                 "prompt_compressor": _compress_stage_b,
                             }
                             if schema_b and not concise_mode:
@@ -1027,6 +1034,67 @@ class PlanningEngine:
                                     "Stage B day %d LLM failure (attempt %d/2): %s",
                                     d_num, attempt_idx + 1, exc,
                                 )
+
+                        # Last-resort section split for this day only if truncation persisted:
+                        # divide day into morning+lunch and afternoon+dinner sub-calls.
+                        err_low = str(day_errors.get(d_num) or "").lower()
+                        if d_num not in validated_days and any(
+                            tok in err_low for tok in ("length", "truncated", "completion token limit", "incomplete json")
+                        ):
+                            combined_acts: list[dict] = []
+                            split_title = str(d_struct.get("theme") or f"Day {d_num} in {request.destination}")
+                            for scope in ("morning", "afternoon"):
+                                try:
+                                    sys_s, usr_s, max_s, _, diag_s = self._remap.build_stage_b_daily_prompt(
+                                        planning_context=planning_ctx,
+                                        request=request,
+                                        day_number=d_num,
+                                        day_date=d_date,
+                                        day_structure=d_struct,
+                                        preferences=preferences,
+                                        candidate_aliases=candidate_aliases,
+                                        exclude_candidate_ids=sorted(used_aliases) if used_aliases else None,
+                                        model_name=primary_model_name,
+                                        compression_level="compact",
+                                        concise_retry=True,
+                                        part_scope=scope,
+                                    )
+                                    stage_b_diags.append(diag_s.to_dict())
+                                    raw_part = await _call_llm_generate_json(
+                                        self._llm,
+                                        system_prompt=sys_s,
+                                        user_prompt=usr_s,
+                                        max_tokens=max_s,
+                                        task="itinerary",
+                                        operation="daily_itinerary",
+                                        stage_name=f"STAGE_B_DAY_{d_num}_{scope.upper()}",
+                                    )
+                                    part_day, _ = _validate_staged_daily_output(
+                                        raw_part,
+                                        day_num=d_num,
+                                        destination=request.destination,
+                                        candidate_aliases=candidate_aliases,
+                                        used_aliases=used_aliases,
+                                        used_attraction_names=used_attraction_names,
+                                        day_theme=split_title,
+                                    )
+                                    if part_day and part_day.get("activities"):
+                                        combined_acts.extend(part_day["activities"])
+                                        if part_day.get("title"):
+                                            split_title = str(part_day["title"])
+                                except Exception as split_exc:
+                                    day_errors[d_num] = str(split_exc)
+                                    logger.warning(
+                                        "Stage B day %d %s split failed: %s",
+                                        d_num, scope, split_exc,
+                                    )
+                            if combined_acts:
+                                validated_days[d_num] = {
+                                    "day_number": d_num,
+                                    "title": split_title,
+                                    "activities": combined_acts,
+                                }
+                                day_errors.pop(d_num, None)
 
                 await asyncio.gather(*(_generate_single_day(ds) for ds in day_structures))
 

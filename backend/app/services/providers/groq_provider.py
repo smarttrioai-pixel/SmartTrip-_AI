@@ -107,6 +107,7 @@ class GroqProvider(BaseLLMProvider):
             max_retries=0,
         )
         self.last_usage: dict[str, int] | None = None
+        self.last_finish_reason: str | None = None
         self.total_tokens_used: int = 0
         logger.info("GroqProvider initialized with model=%s timeout=%.1fs", self._model, self._timeout)
 
@@ -185,10 +186,14 @@ class GroqProvider(BaseLLMProvider):
         )
 
         # Qwen reasoning models accept reasoning_effort="none"; OpenAI GPT-OSS models
-        # may reject "none" with 400/422. Try gracefully and strip if rejected.
+        # support reasoning_effort="low" so thinking tokens don't crowd out JSON.
+        # On 400/422 below, any unsupported reasoning_effort kwarg is stripped automatically.
         extra_kwargs: dict = {}
-        if "qwen" in self._model.lower():
+        m_low = self._model.lower()
+        if "qwen" in m_low:
             extra_kwargs["reasoning_effort"] = "none"
+        elif "gpt-oss" in m_low:
+            extra_kwargs["reasoning_effort"] = "low"
 
         response_formats: list[dict | None] = []
         if json_schema is not None and budget.supports_json_schema:
@@ -267,6 +272,7 @@ class GroqProvider(BaseLLMProvider):
             finish_reason = response.choices[0].finish_reason
         except (AttributeError, IndexError):
             pass
+        self.last_finish_reason = finish_reason
 
         # Log token usage + finish_reason for every call.
         usage = response.usage

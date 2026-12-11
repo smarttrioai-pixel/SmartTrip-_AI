@@ -24,13 +24,21 @@ class ModelTokenBudget:
     max_output_tokens: int
     min_output_tokens: int = 900
     supports_json_schema: bool = True
+    context_window: int = 131072
+    model_max_output_tokens: int = 16384
 
 
-# Conservative baseline TPM limits for Groq models on on_demand tier.
+# Conservative baseline limits for Groq models on on_demand tier.
+# Clearly separates:
+#   - context_window: maximum total context length supported by the model
+#   - model_max_output_tokens: model completion cap
+#   - tpm_limit: Groq on-demand tokens-per-minute request reservation limit
 # Configurable via Settings (GROQ_ITINERARY_TPM_LIMIT, GROQ_CHAT_TPM_LIMIT, etc.).
 _DEFAULT_MODEL_SPECS: dict[str, dict[str, Any]] = {
     "openai/gpt-oss-120b": {
         "tpm_limit": 8000,
+        "context_window": 131072,
+        "model_max_output_tokens": 16384,
         "max_input_tokens": 3100,
         "max_output_tokens": 3200,
         "min_output_tokens": 1100,
@@ -38,6 +46,8 @@ _DEFAULT_MODEL_SPECS: dict[str, dict[str, Any]] = {
     },
     "openai/gpt-oss-20b": {
         "tpm_limit": 8000,
+        "context_window": 131072,
+        "model_max_output_tokens": 16384,
         "max_input_tokens": 4200,
         "max_output_tokens": 1800,
         "min_output_tokens": 400,
@@ -45,6 +55,8 @@ _DEFAULT_MODEL_SPECS: dict[str, dict[str, Any]] = {
     },
     "qwen/qwen3.8-27b": {
         "tpm_limit": 6000,
+        "context_window": 32768,
+        "model_max_output_tokens": 8192,
         "max_input_tokens": 2600,
         "max_output_tokens": 2400,
         "min_output_tokens": 900,
@@ -53,15 +65,20 @@ _DEFAULT_MODEL_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
-# Per-operation output limits (separate from model context window & TPM limits)
+# Per-operation output limits (separate from model context window & TPM limits).
+# Note: Reasoning models (openai/gpt-oss-120b) count internal thinking tokens
+# inside max_tokens, so structure & daily planning need generous headroom.
 OPERATION_OUTPUT_LIMITS: dict[str, tuple[int, int]] = {
     # operation_name: (default_max_output_tokens, min_output_tokens)
-    "trip_structure": (900, 450),
-    "daily_itinerary": (1400, 700),
+    "trip_structure": (1800, 1100),
+    "daily_itinerary": (2400, 1400),
+    "restaurant_selection": (1000, 500),
+    "activity_description": (800, 400),
+    "itinerary_assembly": (1600, 800),
     "itinerary": (3200, 1100),
-    "chat": (1024, 300),
-    "diary": (1536, 400),
-    "repair": (1200, 600),
+    "chat": (1200, 400),
+    "diary": (1600, 600),
+    "repair": (1500, 800),
 }
 
 
@@ -174,6 +191,8 @@ def get_budget_for_model(
         max_output_tokens=max_out,
         min_output_tokens=int(spec["min_output_tokens"]),
         supports_json_schema=bool(spec["supports_json_schema"]),
+        context_window=int(spec.get("context_window", 32768)),
+        model_max_output_tokens=int(spec.get("model_max_output_tokens", 8192)),
     )
 
 
@@ -185,22 +204,30 @@ def get_budget_for_operation(
 ) -> ModelTokenBudget:
     """Resolve operation-scoped ModelTokenBudget (e.g. 'trip_structure', 'daily_itinerary')."""
     base = get_budget_for_model(model_name, safety_ratio=safety_ratio)
+    op_key = (operation or "itinerary").lower()
     op_default, op_min = OPERATION_OUTPUT_LIMITS.get(
-        (operation or "itinerary").lower(),
+        op_key,
         (base.max_output_tokens, base.min_output_tokens),
     )
     try:
         from app.core.config import get_settings
 
         settings = get_settings()
-        if operation == "trip_structure":
-            op_default = int(getattr(settings, "GROQ_STRUCTURE_MAX_TOKENS", op_default))
-        elif operation == "daily_itinerary":
-            op_default = int(getattr(settings, "GROQ_DAILY_MAX_TOKENS", op_default))
+        setting_map = {
+            "trip_structure": "GROQ_STRUCTURE_MAX_TOKENS",
+            "daily_itinerary": "GROQ_DAILY_MAX_TOKENS",
+            "restaurant_selection": "GROQ_RESTAURANT_MAX_TOKENS",
+            "activity_description": "GROQ_DESCRIPTION_MAX_TOKENS",
+            "itinerary_assembly": "GROQ_ASSEMBLY_MAX_TOKENS",
+            "chat": "GROQ_CHAT_MAX_TOKENS",
+        }
+        attr = setting_map.get(op_key)
+        if attr:
+            op_default = int(getattr(settings, attr, op_default))
     except Exception:
         pass
 
-    op_max_out = max(op_min, min(op_default, base.safe_total_budget - 600))
+    op_max_out = max(op_min, min(op_default, base.model_max_output_tokens, base.safe_total_budget - 600))
     op_max_in = min(base.max_input_tokens, max(500, base.safe_total_budget - op_max_out))
     return ModelTokenBudget(
         model_name=base.model_name,
@@ -210,6 +237,8 @@ def get_budget_for_operation(
         max_output_tokens=op_max_out,
         min_output_tokens=op_min,
         supports_json_schema=base.supports_json_schema,
+        context_window=base.context_window,
+        model_max_output_tokens=base.model_max_output_tokens,
     )
 
 
@@ -223,14 +252,66 @@ def compute_safe_max_output_tokens(
     stays inside `budget.safe_total_budget` (protecting against Groq 413 TPM).
     """
     headroom = max(budget.min_output_tokens, budget.safe_total_budget - max(0, estimated_input_tokens))
-    capped = min(requested_max_tokens, budget.max_output_tokens, headroom)
+    capped = min(requested_max_tokens, budget.max_output_tokens, budget.model_max_output_tokens, headroom)
     return max(256, int(capped))
+
+
+def compute_truncation_recovery_max_tokens(
+    model_budget: ModelTokenBudget,
+    estimated_input_tokens: int,
+    previous_max_tokens: int,
+) -> tuple[int, bool]:
+    """
+    After `finish_reason='length'`, expand max_tokens safely within TPM & model limits
+    instead of retrying the exact same output budget that just truncated.
+
+    Returns (new_max_tokens, increased_bool).
+    """
+    available_headroom = model_budget.safe_total_budget - max(0, estimated_input_tokens) - 100
+    hard_cap = min(model_budget.model_max_output_tokens, available_headroom)
+    target = max(
+        int(previous_max_tokens * 1.75),
+        previous_max_tokens + 700,
+        model_budget.max_output_tokens,
+    )
+    expanded = max(256, min(target, hard_cap))
+    return int(expanded), (expanded > previous_max_tokens)
+
+
+def can_fallback_fit_budget(
+    fb_budget: ModelTokenBudget,
+    estimated_input_tokens: int,
+    required_output_tokens: int,
+) -> tuple[bool, int, str]:
+    """
+    Verify BEFORE switching to fallback model (e.g. qwen/qwen3.8-27b with 6000 TPM)
+    that both its context window and TPM budget can fit input + meaningful output.
+
+    Returns (can_fit, safe_output_tokens, reason).
+    """
+    if estimated_input_tokens >= fb_budget.context_window:
+        return False, 0, f"input_exceeds_context_window({estimated_input_tokens}>={fb_budget.context_window})"
+    available_tpm = fb_budget.safe_total_budget - max(0, estimated_input_tokens)
+    min_viable = min(fb_budget.min_output_tokens, max(450, required_output_tokens))
+    if available_tpm < min_viable:
+        return False, 0, (
+            f"insufficient_fallback_tpm_headroom(available={available_tpm}, "
+            f"required_min={min_viable}, tpm_limit={fb_budget.tpm_limit})"
+        )
+    allocated = min(
+        max(required_output_tokens, fb_budget.min_output_tokens),
+        fb_budget.max_output_tokens,
+        fb_budget.model_max_output_tokens,
+        available_tpm,
+    )
+    return True, max(256, int(allocated)), "ok"
 
 
 @dataclass
 class TokenDiagnostics:
     model_name: str
     operation: str = "itinerary"
+    stage_name: str = ""
     system_prompt_tokens: int = 0
     user_prompt_tokens: int = 0
     candidate_context_tokens: int = 0
@@ -241,6 +322,11 @@ class TokenDiagnostics:
     total_estimated_input_tokens: int = 0
     expected_output_tokens: int = 0
     max_output_tokens: int = 0
+    actual_output_tokens: int = 0
+    finish_reason: str = ""
+    retry_reason: str = ""
+    fallback_model: str = ""
+    json_validation_result: str = ""
     total_request_tokens: int = 0
     compression_level: str = "normal"
     tpm_limit: int = 0

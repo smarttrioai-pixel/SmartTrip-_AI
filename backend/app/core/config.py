@@ -134,13 +134,33 @@ class Settings(BaseSettings):
     )
 
     GROQ_STRUCTURE_MAX_TOKENS: int = Field(
-        default=900,
-        description="Maximum completion tokens for Stage A trip structure allocation JSON.",
+        default=1800,
+        description="Maximum completion tokens for Stage A trip structure allocation JSON (accounts for reasoning + JSON).",
     )
 
     GROQ_DAILY_MAX_TOKENS: int = Field(
-        default=1400,
+        default=2400,
         description="Maximum completion tokens per day for Stage B daily itinerary JSON.",
+    )
+
+    GROQ_RESTAURANT_MAX_TOKENS: int = Field(
+        default=1000,
+        description="Maximum completion tokens for restaurant/alternative selection.",
+    )
+
+    GROQ_DESCRIPTION_MAX_TOKENS: int = Field(
+        default=800,
+        description="Maximum completion tokens for activity descriptions / itinerary modifications.",
+    )
+
+    GROQ_ASSEMBLY_MAX_TOKENS: int = Field(
+        default=1600,
+        description="Maximum completion tokens for final itinerary assembly / repair.",
+    )
+
+    GROQ_CHAT_MAX_TOKENS: int = Field(
+        default=1200,
+        description="Maximum completion tokens for conversational chatbot responses.",
     )
 
     TRIP_GENERATION_TIMEOUT_SECONDS: float = Field(

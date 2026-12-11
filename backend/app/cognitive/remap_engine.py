@@ -205,6 +205,8 @@ class ReMAPEngine:
         candidate_aliases: dict[str, Any],
         model_name: str = "openai/gpt-oss-120b",
         compression_level: str = "normal",
+        concise_retry: bool = False,
+        override_max_tokens: int | None = None,
     ):
         sys_p, usr_p, max_out, use_schema, diag = self._context_builder.build_trip_structure_prompt(
             planning_context=planning_context,
@@ -214,6 +216,8 @@ class ReMAPEngine:
             candidate_aliases=candidate_aliases,
             model_name=model_name,
             compression_level=compression_level,
+            concise_retry=concise_retry,
+            override_max_tokens=override_max_tokens,
         )
         planning_context.add_stage(
             PipelineStage(
@@ -356,6 +360,8 @@ class ReMAPEngine:
         model_name: str = "openai/gpt-oss-120b",
         compression_level: str = "normal",
         concise_retry: bool = False,
+        override_max_tokens: int | None = None,
+        part_scope: str = "",
     ):
         return self._context_builder.build_daily_planning_prompt(
             planning_context=planning_context,
@@ -369,6 +375,8 @@ class ReMAPEngine:
             model_name=model_name,
             compression_level=compression_level,
             concise_retry=concise_retry,
+            override_max_tokens=override_max_tokens,
+            part_scope=part_scope,
         )
 
     # ------------------------------------------------------------------

@@ -31,7 +31,10 @@ from dataclasses import dataclass
 from typing import AsyncIterator, Callable
 
 from app.core.token_budget import (
+    ModelTokenBudget,
+    can_fallback_fit_budget,
     compute_safe_max_output_tokens,
+    compute_truncation_recovery_max_tokens,
     estimate_messages_tokens,
     get_budget_for_model,
     get_budget_for_operation,
@@ -100,6 +103,13 @@ class ExecutionMeta:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    finish_reason: str = "stop"
+    retry_reason: str = ""
+    stage_name: str = ""
+    estimated_input_tokens: int = 0
+    max_output_tokens: int = 0
+    fallback_model: str = ""
+    json_validation_result: str = "valid"
 
 
 class _CircuitBreaker:
@@ -278,6 +288,7 @@ class LLMService:
         max_tokens: int = 2048,
         task: str = "itinerary",
         operation: str = "",
+        stage_name: str = "",
         json_schema: dict | None = None,
         schema_name: str = "smarttrip_response",
         prompt_compressor: Callable | None = None,
@@ -315,6 +326,7 @@ class LLMService:
                 extra_kwargs["json_schema"] = json_schema
                 extra_kwargs["schema_name"] = schema_name
 
+        resolved_stage = stage_name or operation or task
         cleaned = await self._execute_with_retry_and_fallback(
             "generate_json",
             primary,
@@ -323,18 +335,21 @@ class LLMService:
             user_prompt,
             prompt_compressor=prompt_compressor,
             operation_type=operation or task,
+            stage_name=resolved_stage,
             temperature=temperature,
             max_tokens=effective_max_tokens,
             **extra_kwargs,
         )
 
         # Parse JSON, attempting deterministic local repair before raising
+        json_validation_status = "valid"
         try:
             result = json.loads(cleaned)
         except json.JSONDecodeError as exc:
             repaired = _repair_json_locally(cleaned)
             try:
                 result = json.loads(repaired)
+                json_validation_status = "repaired"
                 logger.info(
                     "generate_json recovered via local JSON repair | model=%s",
                     self.last_execution_meta.model if self.last_execution_meta else primary.model_name,
@@ -349,6 +364,23 @@ class LLMService:
                     "unterminated string" in str(exc).lower()
                     or "expecting value" in str(exc).lower()
                 ) and len(cleaned) > 500
+                json_validation_status = "truncated" if is_truncation else "invalid_json"
+                if self.last_execution_meta is not None:
+                    self.last_execution_meta.json_validation_result = json_validation_status
+                logger.error(
+                    "LLM_STAGE_DIAGNOSTICS stage_name=%s model=%s estimated_input_tokens=%d "
+                    "max_output_tokens=%d finish_reason=%s actual_output_tokens=%d "
+                    "retry_reason=%s fallback_model=%s json_validation_result=%s",
+                    resolved_stage,
+                    used_model,
+                    self.last_execution_meta.estimated_input_tokens if self.last_execution_meta else est_in,
+                    self.last_execution_meta.max_output_tokens if self.last_execution_meta else effective_max_tokens,
+                    self.last_execution_meta.finish_reason if self.last_execution_meta else "unknown",
+                    self.last_execution_meta.completion_tokens if self.last_execution_meta else 0,
+                    self.last_execution_meta.retry_reason if self.last_execution_meta else "none",
+                    self.last_execution_meta.fallback_model if self.last_execution_meta else "none",
+                    json_validation_status,
+                )
                 if is_truncation:
                     logger.warning(
                         "generate_json truncated response | provider=%s model=%s latency=%.3fs len=%d",
@@ -372,11 +404,21 @@ class LLMService:
 
         elapsed = time.monotonic() - start
         _circuit_breaker.record_success()
+        if self.last_execution_meta is not None:
+            self.last_execution_meta.json_validation_result = json_validation_status
         logger.info(
-            "generate_json succeeded | provider=%s model=%s fallback=%s latency=%.3fs",
-            primary.provider_name,
+            "LLM_STAGE_DIAGNOSTICS stage_name=%s model=%s estimated_input_tokens=%d "
+            "max_output_tokens=%d finish_reason=%s actual_output_tokens=%d "
+            "retry_reason=%s fallback_model=%s json_validation_result=%s latency=%.3fs",
+            resolved_stage,
             self.last_execution_meta.model if self.last_execution_meta else primary.model_name,
-            self.last_execution_meta.fallback_used if self.last_execution_meta else False,
+            self.last_execution_meta.estimated_input_tokens if self.last_execution_meta else est_in,
+            self.last_execution_meta.max_output_tokens if self.last_execution_meta else effective_max_tokens,
+            self.last_execution_meta.finish_reason if self.last_execution_meta else "stop",
+            self.last_execution_meta.completion_tokens if self.last_execution_meta else 0,
+            (self.last_execution_meta.retry_reason or "none") if self.last_execution_meta else "none",
+            (self.last_execution_meta.fallback_model or "none") if self.last_execution_meta else "none",
+            json_validation_status,
             elapsed,
         )
         return result
@@ -505,6 +547,7 @@ class LLMService:
         *args,
         prompt_compressor: Callable | None = None,
         operation_type: str = "",
+        stage_name: str = "",
         **kwargs,
     ):
         """
@@ -512,8 +555,8 @@ class LLMService:
           1. Circuit-breaker check.
           2. Exponential backoff + jitter on transient 429/5xx errors.
           3. NEVER retry identical oversized HTTP 413 or finish_reason='length' payloads —
-             apply controlled context/output recovery first, then retry at most once before fallback.
-          4. Controlled fallback honoring the fallback model's own TPM budget.
+             apply controlled output expansion + scope compression first, then retry once.
+          4. Controlled fallback verifying context window and TPM headroom BEFORE invocation.
         """
         if _circuit_breaker.is_open():
             raise RuntimeError(
@@ -521,7 +564,9 @@ class LLMService:
                 "Please try again later."
             )
 
+        resolved_stage = stage_name or operation_type or operation
         last_error: RuntimeError | None = None
+        retry_reason: str = ""
         cur_args = args
         primary_fn = getattr(primary_provider, method_name)
 
@@ -536,6 +581,12 @@ class LLMService:
         for attempt in range(1, _MAX_API_RETRIES + 2):
             start = time.monotonic()
             prompt_len = _estimate_prompt_length(cur_args)
+            est_cur_in = estimate_messages_tokens(
+                str(cur_args[0]) if len(cur_args) > 0 and isinstance(cur_args[0], str) else "",
+                str(cur_args[-1]) if cur_args and isinstance(cur_args[-1], str) else "",
+                json_schema=call_kwargs.get("json_schema"),
+            )
+            cur_max_out = int(call_kwargs.get("max_tokens") or 0)
             try:
                 result = await primary_fn(*cur_args, **call_kwargs)
                 elapsed = time.monotonic() - start
@@ -545,17 +596,25 @@ class LLMService:
                     primary_model=primary_provider.model_name,
                     fallback_used=False,
                     latency_ms=elapsed * 1000,
+                    finish_reason=getattr(primary_provider, "last_finish_reason", None) or "stop",
+                    retry_reason=retry_reason,
+                    stage_name=resolved_stage,
+                    estimated_input_tokens=est_cur_in,
+                    max_output_tokens=cur_max_out,
                 )
                 logger.info(
-                    "%s succeeded | provider=%s model=%s attempt=%d "
-                    "latency=%.3fs prompt_chars=%d response_chars=%d",
+                    "%s succeeded | stage=%s provider=%s model=%s attempt=%d "
+                    "est_in=%d max_out=%d actual_out=%d finish_reason=%s latency=%.3fs",
                     operation,
+                    resolved_stage,
                     primary_provider.provider_name,
                     primary_provider.model_name,
                     attempt,
+                    est_cur_in,
+                    cur_max_out,
+                    self.last_execution_meta.completion_tokens if self.last_execution_meta else 0,
+                    self.last_execution_meta.finish_reason if self.last_execution_meta else "stop",
                     elapsed,
-                    prompt_len,
-                    len(result) if isinstance(result, str) else 0,
                 )
                 return result
 
@@ -565,15 +624,28 @@ class LLMService:
                 is_413 = _is_payload_too_large_error(exc)
                 is_trunc = _is_truncation_error(exc)
                 is_retryable = _is_retryable_error(exc)
+                actual_usage = getattr(primary_provider, "last_usage", None) or {}
+                actual_out_tok = int(actual_usage.get("completion_tokens", 0) or 0)
+                detected_finish = (
+                    getattr(primary_provider, "last_finish_reason", None)
+                    or ("length" if is_trunc else "error")
+                )
 
                 logger.warning(
-                    "%s failed (attempt %d/%d) | provider=%s model=%s "
-                    "latency=%.3fs retryable=%s payload_too_large=%s truncated=%s error=%s",
+                    "%s failed (attempt %d/%d) | stage=%s provider=%s model=%s "
+                    "est_input_tokens=%d max_output_tokens=%d actual_output_tokens=%d "
+                    "finish_reason=%s latency=%.3fs retryable=%s payload_too_large=%s "
+                    "truncated=%s error=%s",
                     operation,
                     attempt,
                     _MAX_API_RETRIES + 1,
+                    resolved_stage,
                     primary_provider.provider_name,
                     primary_provider.model_name,
+                    est_cur_in,
+                    cur_max_out,
+                    actual_out_tok,
+                    detected_finish,
                     elapsed,
                     is_retryable,
                     is_413,
@@ -581,52 +653,78 @@ class LLMService:
                     exc,
                 )
 
-                # On finish_reason='length' / incomplete JSON: shrink output scope, drop schema, retry once
+                # On finish_reason='length' / incomplete JSON:
+                # NEVER retry identical request! Expand max_tokens safely within model TPM headroom
+                # and drop verbose schema / switch to concise scope before retrying ONCE.
                 if is_trunc and truncation_recovery_attempts < 1:
                     truncation_recovery_attempts += 1
-                    op_budget = (
-                        get_budget_for_operation(primary_provider.model_name, operation_type)
-                        if operation_type
-                        else get_budget_for_model(primary_provider.model_name)
+                    retry_reason = "output_truncation_finish_reason_length"
+                    model_budget = get_budget_for_model(primary_provider.model_name)
+                    est_no_schema = estimate_messages_tokens(
+                        str(cur_args[0]) if len(cur_args) > 0 and isinstance(cur_args[0], str) else "",
+                        str(cur_args[-1]) if cur_args and isinstance(cur_args[-1], str) else "",
+                    )
+                    expanded_max, _ = compute_truncation_recovery_max_tokens(
+                        model_budget, est_no_schema, cur_max_out
+                    )
+                    recovery_budget = ModelTokenBudget(
+                        model_name=model_budget.model_name,
+                        tpm_limit=model_budget.tpm_limit,
+                        safe_total_budget=model_budget.safe_total_budget,
+                        max_input_tokens=model_budget.max_input_tokens,
+                        max_output_tokens=expanded_max,
+                        min_output_tokens=min(expanded_max, model_budget.min_output_tokens),
+                        supports_json_schema=False,
+                        context_window=model_budget.context_window,
+                        model_max_output_tokens=model_budget.model_max_output_tokens,
                     )
                     if prompt_compressor is not None and len(cur_args) == 2:
                         try:
-                            recovered = prompt_compressor("concise_retry", op_budget)
+                            recovered = prompt_compressor("concise_retry", recovery_budget)
                             if recovered is not None:
                                 r_sys, r_usr, r_out, _ = recovered
+                                r_in = estimate_messages_tokens(r_sys, r_usr)
+                                rec_avail = max(256, model_budget.safe_total_budget - r_in - 80)
+                                final_out = min(
+                                    max(int(r_out), expanded_max),
+                                    model_budget.model_max_output_tokens,
+                                    rec_avail,
+                                )
                                 cur_args = (r_sys, r_usr)
                                 call_kwargs = dict(call_kwargs)
                                 call_kwargs.pop("json_schema", None)
                                 call_kwargs.pop("schema_name", None)
-                                call_kwargs["max_tokens"] = r_out
+                                call_kwargs["max_tokens"] = final_out
                                 logger.info(
-                                    "%s truncation_recovery applied | model=%s new_prompt_chars=%d new_max_tokens=%d",
-                                    operation, primary_provider.model_name, _estimate_prompt_length(cur_args), r_out,
+                                    "%s truncation_recovery applied | stage=%s model=%s "
+                                    "prev_max_tokens=%d new_max_tokens=%d new_est_in=%d",
+                                    operation, resolved_stage, primary_provider.model_name,
+                                    cur_max_out, final_out, r_in,
                                 )
                                 continue
                         except Exception as comp_exc:
                             logger.warning("Truncation prompt_compressor failed: %s", comp_exc)
-                    elif len(cur_args) == 2 and isinstance(cur_args[1], str):
-                        # Strip strict schema and add concise-output constraint cleanly (never retrying identical payload)
+                    if len(cur_args) == 2 and isinstance(cur_args[1], str):
                         call_kwargs = dict(call_kwargs)
                         call_kwargs.pop("json_schema", None)
                         call_kwargs.pop("schema_name", None)
-                        concise_note = "\n\nCRITICAL RECOVERY: Output compact JSON with max 6 items and <=10 word descriptions."
+                        concise_note = "\n\nCRITICAL RECOVERY: Output ultra-compact valid JSON only (no extra prose, concise descriptions)."
                         cur_args = (cur_args[0], cur_args[1] + concise_note)
-                        if "max_tokens" in call_kwargs:
-                            est_in_rec = estimate_messages_tokens(str(cur_args[0]), str(cur_args[1]))
-                            call_kwargs["max_tokens"] = compute_safe_max_output_tokens(
-                                op_budget, est_in_rec, max(op_budget.max_output_tokens, int(call_kwargs["max_tokens"]))
-                            )
+                        est_in_rec = estimate_messages_tokens(str(cur_args[0]), str(cur_args[1]))
+                        rec_avail = max(256, model_budget.safe_total_budget - est_in_rec - 80)
+                        call_kwargs["max_tokens"] = min(expanded_max, model_budget.model_max_output_tokens, rec_avail)
                         logger.info(
-                            "%s truncation_recovery inline concise note applied | model=%s max_tokens=%s",
-                            operation, primary_provider.model_name, call_kwargs.get("max_tokens"),
+                            "%s truncation_recovery inline expansion applied | stage=%s model=%s "
+                            "prev_max_tokens=%d new_max_tokens=%s",
+                            operation, resolved_stage, primary_provider.model_name,
+                            cur_max_out, call_kwargs.get("max_tokens"),
                         )
                         continue
                     break
 
                 # On HTTP 413 (TPM exceeded): compress context & reduce max_tokens instead of retrying identical payload
                 if is_413 and compressed_413_attempts < 1:
+                    retry_reason = "http_413_tpm_exceeded"
                     comp_level = "compact" if compressed_413_attempts == 0 else "minimal"
                     shrunk_args, shrunk_kwargs, reduced = self._shrink_payload_for_tpm(
                         cur_args,
@@ -640,8 +738,10 @@ class LLMService:
                         cur_args = shrunk_args
                         call_kwargs = shrunk_kwargs
                         logger.info(
-                            "%s 413_adaptive_compression applied | model=%s new_prompt_chars=%d new_max_tokens=%s",
+                            "%s 413_adaptive_compression applied | stage=%s model=%s "
+                            "new_prompt_chars=%d new_max_tokens=%s",
                             operation,
+                            resolved_stage,
                             primary_provider.model_name,
                             _estimate_prompt_length(cur_args),
                             call_kwargs.get("max_tokens"),
@@ -652,6 +752,7 @@ class LLMService:
                 if not is_retryable or attempt >= _MAX_API_RETRIES + 1:
                     break
 
+                retry_reason = "transient_429_or_5xx"
                 backoff = min(_DEFAULT_RETRY_BACKOFF * (2 ** (attempt - 1)), _MAX_RETRY_AFTER)
                 error_text = str(exc).lower()
                 if "429" in error_text or "rate limit" in error_text:
@@ -681,25 +782,32 @@ class LLMService:
                 fb_kwargs.pop("json_schema", None)
                 fb_kwargs.pop("schema_name", None)
 
-            # Fit request strictly inside fallback model's own TPM + operation budget (never assume unlimited!)
-            fb_budget = (
+            # Fit request strictly inside fallback model's own context window + TPM + operation budget
+            fb_model_budget = get_budget_for_model(fb.model_name)
+            fb_op_budget = (
                 get_budget_for_operation(fb.model_name, operation_type)
                 if operation_type
-                else get_budget_for_model(fb.model_name)
+                else fb_model_budget
             )
+            if not fb_model_budget.supports_json_schema:
+                fb_kwargs.pop("json_schema", None)
+                fb_kwargs.pop("schema_name", None)
+
             fb_est_in = estimate_messages_tokens(
                 str(fb_args[0]) if fb_args and isinstance(fb_args[0], str) else "",
                 str(fb_args[-1]) if fb_args and isinstance(fb_args[-1], str) else "",
-                json_schema=fb_kwargs.get("json_schema") if fb_budget.supports_json_schema else None,
+                json_schema=fb_kwargs.get("json_schema") if fb_model_budget.supports_json_schema else None,
             )
-            if not fb_budget.supports_json_schema:
-                fb_kwargs.pop("json_schema", None)
-                fb_kwargs.pop("schema_name", None)
-            if "max_tokens" in fb_kwargs:
-                fb_kwargs["max_tokens"] = compute_safe_max_output_tokens(
-                    fb_budget, fb_est_in, int(fb_kwargs["max_tokens"])
-                )
-            if fb_est_in > fb_budget.max_input_tokens:
+            prev_req_out = int(fb_kwargs.get("max_tokens") or fb_op_budget.max_output_tokens)
+            required_out = (
+                max(fb_op_budget.max_output_tokens, prev_req_out)
+                if _is_truncation_error(last_error)
+                else fb_op_budget.max_output_tokens
+            )
+            can_fit, fb_alloc_out, fit_reason = can_fallback_fit_budget(
+                fb_model_budget, fb_est_in, required_out
+            )
+            if not can_fit or fb_est_in > fb_op_budget.max_input_tokens:
                 fb_args, fb_kwargs, _ = self._shrink_payload_for_tpm(
                     fb_args,
                     fb_kwargs,
@@ -707,42 +815,90 @@ class LLMService:
                     level="minimal",
                     prompt_compressor=prompt_compressor,
                 )
+                fb_est_in = estimate_messages_tokens(
+                    str(fb_args[0]) if fb_args and isinstance(fb_args[0], str) else "",
+                    str(fb_args[-1]) if fb_args and isinstance(fb_args[-1], str) else "",
+                )
+                can_fit, fb_alloc_out, fit_reason = can_fallback_fit_budget(
+                    fb_model_budget, fb_est_in, required_out
+                )
 
-            logger.warning(
-                "%s switching to fallback model | primary=%s fallback=%s fallback_tpm=%d reason=%s",
-                operation,
-                primary_provider.model_name,
-                fb.model_name,
-                fb_budget.tpm_limit,
-                last_error,
-            )
-            fb_start = time.monotonic()
-            try:
-                result = await fb_fn(*fb_args, **fb_kwargs)
-                fb_elapsed = time.monotonic() - fb_start
-                _circuit_breaker.record_success()
-                self._record_meta(
-                    provider=fb,
-                    primary_model=primary_provider.model_name,
-                    fallback_used=True,
-                    latency_ms=fb_elapsed * 1000,
-                )
-                logger.info(
-                    "%s fallback succeeded | provider=%s model=%s latency=%.3fs",
-                    operation, fb.provider_name, fb.model_name, fb_elapsed,
-                )
-                return result
-            except RuntimeError as fb_exc:
+            if not can_fit:
                 logger.error(
-                    "%s fallback also failed | fallback_model=%s error=%s",
-                    operation, fb.model_name, fb_exc,
+                    "LLM_STAGE_DIAGNOSTICS stage_name=%s model=%s estimated_input_tokens=%d "
+                    "max_output_tokens=0 finish_reason=aborted actual_output_tokens=0 "
+                    "retry_reason=%s fallback_model=%s json_validation_result=fallback_budget_exceeded reason=%s",
+                    resolved_stage,
+                    primary_provider.model_name,
+                    fb_est_in,
+                    retry_reason or "fallback_budget_check",
+                    fb.model_name,
+                    fit_reason,
                 )
-                last_error = fb_exc
+                last_error = RuntimeError(
+                    f"Fallback model {fb.model_name} (TPM={fb_model_budget.tpm_limit}, "
+                    f"context={fb_model_budget.context_window}) cannot fit request safely: {fit_reason}. "
+                    f"Primary failure: {last_error}"
+                )
+            else:
+                if "max_tokens" in fb_kwargs or fb_alloc_out:
+                    fb_kwargs["max_tokens"] = fb_alloc_out
+
+                logger.warning(
+                    "%s switching to fallback model | stage=%s primary=%s fallback=%s "
+                    "fallback_tpm=%d fallback_context=%d fb_est_in=%d fb_max_out=%d reason=%s",
+                    operation,
+                    resolved_stage,
+                    primary_provider.model_name,
+                    fb.model_name,
+                    fb_model_budget.tpm_limit,
+                    fb_model_budget.context_window,
+                    fb_est_in,
+                    fb_alloc_out,
+                    last_error,
+                )
+                fb_start = time.monotonic()
+                try:
+                    result = await fb_fn(*fb_args, **fb_kwargs)
+                    fb_elapsed = time.monotonic() - fb_start
+                    _circuit_breaker.record_success()
+                    self._record_meta(
+                        provider=fb,
+                        primary_model=primary_provider.model_name,
+                        fallback_used=True,
+                        latency_ms=fb_elapsed * 1000,
+                        finish_reason=getattr(fb, "last_finish_reason", None) or "stop",
+                        retry_reason=retry_reason or "primary_failed_fallback",
+                        stage_name=resolved_stage,
+                        estimated_input_tokens=fb_est_in,
+                        max_output_tokens=fb_alloc_out,
+                        fallback_model=fb.model_name,
+                    )
+                    logger.info(
+                        "%s fallback succeeded | stage=%s provider=%s model=%s "
+                        "est_in=%d max_out=%d actual_out=%d latency=%.3fs",
+                        operation,
+                        resolved_stage,
+                        fb.provider_name,
+                        fb.model_name,
+                        fb_est_in,
+                        fb_alloc_out,
+                        self.last_execution_meta.completion_tokens if self.last_execution_meta else 0,
+                        fb_elapsed,
+                    )
+                    return result
+                except RuntimeError as fb_exc:
+                    logger.error(
+                        "%s fallback also failed | stage=%s fallback_model=%s fb_max_out=%d error=%s",
+                        operation, resolved_stage, fb.model_name, fb_alloc_out, fb_exc,
+                    )
+                    last_error = fb_exc
 
         _circuit_breaker.record_failure()
         logger.error(
-            "%s exhausted all retries | provider=%s model=%s error=%s",
+            "%s exhausted all retries | stage=%s provider=%s model=%s error=%s",
             operation,
+            resolved_stage,
             primary_provider.provider_name,
             primary_provider.model_name,
             last_error,
@@ -756,6 +912,12 @@ class LLMService:
         primary_model: str,
         fallback_used: bool,
         latency_ms: float,
+        finish_reason: str = "stop",
+        retry_reason: str = "",
+        stage_name: str = "",
+        estimated_input_tokens: int = 0,
+        max_output_tokens: int = 0,
+        fallback_model: str = "",
     ) -> None:
         usage = getattr(provider, "last_usage", None) or {}
         p_tok = int(usage.get("prompt_tokens", 0))
@@ -771,6 +933,12 @@ class LLMService:
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
             total_tokens=t_tok,
+            finish_reason=finish_reason,
+            retry_reason=retry_reason,
+            stage_name=stage_name,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=max_output_tokens,
+            fallback_model=fallback_model if fallback_used else "",
         )
 
 

@@ -10,6 +10,7 @@ from app.cognitive.place_consistency import is_food_place
 from app.schemas.trip import ActivityAlternative
 from app.cognitive.recommendation_engine import RecommendationEngine
 from app.cognitive.memory_engine import MemoryEngine
+from app.core.token_budget import get_budget_for_operation
 from app.services.llm_service import LLMService
 from app.services.place_enrichment_service import PlaceEnrichmentService
 
@@ -236,9 +237,13 @@ class AlternativeRecommendationService:
                     "In 1-2 short sentences, explain why this is a good fit."
                 )
                 try:
+                    desc_budget = get_budget_for_operation("openai/gpt-oss-120b", "activity_description")
                     reason = await asyncio.wait_for(
                         self._llm.generate(
-                            sys_prompt, user_prompt, max_tokens=100, task="itinerary"
+                            sys_prompt,
+                            user_prompt,
+                            max_tokens=desc_budget.max_output_tokens,
+                            task="itinerary",
                         ),
                         timeout=15.0,
                     )

@@ -814,19 +814,28 @@ class ContextBuilder:
         *,
         model_name: str = "openai/gpt-oss-120b",
         compression_level: str = "normal",
+        concise_retry: bool = False,
+        override_max_tokens: int | None = None,
     ) -> tuple[str, str, int, bool, TokenDiagnostics]:
         """Stage A prompt: allocate disjoint VERIFIED CANDIDATE PLACES across days."""
         budget = get_budget_for_operation(model_name, "trip_structure")
-        sys_p = (
-            "You are SmartTrip AI's Stage-A Trip Architect. Output ONLY valid JSON matching "
-            "{days:[{day_number,theme,cluster_id,attraction_ids,meal_focus}],estimated_total_cost}.\n"
-            "Rules: Allocate 3-5 unique attraction candidate IDs from VERIFIED CANDIDATE PLACES "
-            "per full day grouped by GEO CLUSTERS. Never repeat attraction_ids across days. "
-            "No descriptions or invented places."
-        )
+        if concise_retry:
+            sys_p = (
+                "Return compact JSON ONLY: "
+                "{days:[{day_number,theme,cluster_id,attraction_ids,meal_focus}],estimated_total_cost}. "
+                "3-4 unique attraction IDs per day from VERIFIED CANDIDATE PLACES. No extra prose."
+            )
+        else:
+            sys_p = (
+                "You are SmartTrip AI's Stage-A Trip Architect. Output ONLY valid JSON matching "
+                "{days:[{day_number,theme,cluster_id,attraction_ids,meal_focus}],estimated_total_cost}.\n"
+                "Rules: Allocate 3-5 unique attraction candidate IDs from VERIFIED CANDIDATE PLACES "
+                "per full day grouped by GEO CLUSTERS. Never repeat attraction_ids across days. "
+                "No descriptions or invented places."
+            )
 
         attrs: list[tuple[str, dict[str, Any]]] = list(candidate_aliases.get("attractions") or [])
-        cap = 16 if compression_level == "minimal" else (22 if compression_level == "compact" else 28)
+        cap = 16 if (compression_level == "minimal" or concise_retry) else (22 if compression_level == "compact" else 28)
         # Preserve diversity & iconic first (already ranked)
         pool_lines: list[str] = ["=== VERIFIED CANDIDATE PLACES (IDs for attraction_ids) ==="]
         for alias, p in attrs[:cap]:
@@ -867,16 +876,22 @@ class ContextBuilder:
             *pool_lines,
         ]
         usr_p = "\n".join(s for s in sections if s)
-        use_schema = budget.supports_json_schema and compression_level != "minimal"
+        use_schema = budget.supports_json_schema and compression_level != "minimal" and not concise_retry
         schema_arg = TRIP_STRUCTURE_JSON_SCHEMA if use_schema else None
         est_in = estimate_messages_tokens(sys_p, usr_p, json_schema=schema_arg)
-        max_out = compute_safe_max_output_tokens(budget, est_in, budget.max_output_tokens)
+        desired_out = max(budget.max_output_tokens, int(override_max_tokens or 0))
+        if override_max_tokens and override_max_tokens > budget.max_output_tokens:
+            avail = max(budget.min_output_tokens, budget.safe_total_budget - est_in - 100)
+            max_out = max(256, min(desired_out, budget.model_max_output_tokens, avail))
+        else:
+            max_out = compute_safe_max_output_tokens(budget, est_in, desired_out)
         cand_tok = estimate_tokens("\n".join(pool_lines))
         scif_tok = estimate_tokens("\n".join(scif_bits))
 
         diag = TokenDiagnostics(
             model_name=budget.model_name,
             operation="trip_structure",
+            stage_name="STAGE_A_TRIP_STRUCTURE",
             system_prompt_tokens=estimate_tokens(sys_p),
             user_prompt_tokens=estimate_tokens(usr_p),
             candidate_context_tokens=cand_tok,
@@ -885,10 +900,10 @@ class ContextBuilder:
             memory_context_tokens=estimate_tokens(planning_context.memory_summary[:160]) if planning_context.memory_summary else 0,
             weather_context_tokens=0,
             total_estimated_input_tokens=est_in,
-            expected_output_tokens=min(max_out, max(220, num_days * 75)),
+            expected_output_tokens=min(max_out, max(320, num_days * 110)),
             max_output_tokens=max_out,
             total_request_tokens=est_in + max_out,
-            compression_level=compression_level,
+            compression_level="concise_retry" if concise_retry else compression_level,
             tpm_limit=budget.tpm_limit,
             safe_total_budget=budget.safe_total_budget,
         )
@@ -908,17 +923,24 @@ class ContextBuilder:
         model_name: str = "openai/gpt-oss-120b",
         compression_level: str = "normal",
         concise_retry: bool = False,
+        override_max_tokens: int | None = None,
+        part_scope: str = "",
     ) -> tuple[str, str, int, bool, TokenDiagnostics]:
         """
         Stage B prompt: generates ONE compact validated day using ONLY that day's
         allocated attractions + backup attractions + meals from VERIFIED CANDIDATE PLACES.
         """
         budget = get_budget_for_operation(model_name, "daily_itinerary")
-        max_acts = 6 if concise_retry else 8
+        max_acts = 4 if part_scope else (6 if concise_retry else 8)
+        scope_rule = ""
+        if part_scope == "morning":
+            scope_rule = "Generate MORNING + LUNCH only (08:00-14:00, max 4 items: breakfast, 2 attractions, lunch). "
+        elif part_scope == "afternoon":
+            scope_rule = "Generate AFTERNOON + DINNER only (14:00-21:30, max 4 items: 2 attractions, dinner). "
         sys_p = (
             "You are SmartTrip AI's Daily Planner. Output ONLY valid JSON matching "
             "{day_number,title,activities:[{name,category,meal_type,start_time,end_time,description,candidate_id}]}.\n"
-            f"Rules: Plan Day {day_number} ONLY (up to {max_acts} items total: 3-5 attractions from "
+            f"Rules: {scope_rule}Plan Day {day_number} ONLY (up to {max_acts} items total: 3-5 attractions from "
             "VERIFIED CANDIDATE PLACES + breakfast, lunch, dinner category='meal'). "
             "Use exact candidate_id from list below; set start_time/end_time in 24h HH:MM chronological order; "
             "keep each description 1 concise factual sentence (<=14 words); NEVER invent places or coordinates; "
@@ -1008,12 +1030,17 @@ class ContextBuilder:
         use_schema = budget.supports_json_schema and compression_level != "minimal" and not concise_retry
         schema_arg = DAILY_ITINERARY_JSON_SCHEMA if use_schema else None
         est_in = estimate_messages_tokens(sys_p, usr_p, json_schema=schema_arg)
-        desired_out = 1050 if concise_retry else budget.max_output_tokens
-        max_out = compute_safe_max_output_tokens(budget, est_in, desired_out)
+        desired_out = max(budget.max_output_tokens, int(override_max_tokens or 0))
+        if override_max_tokens and override_max_tokens > budget.max_output_tokens:
+            avail = max(budget.min_output_tokens, budget.safe_total_budget - est_in - 100)
+            max_out = max(256, min(desired_out, budget.model_max_output_tokens, avail))
+        else:
+            max_out = compute_safe_max_output_tokens(budget, est_in, desired_out)
 
         diag = TokenDiagnostics(
             model_name=budget.model_name,
             operation="daily_itinerary",
+            stage_name=f"STAGE_B_DAY_{day_number}" + (f"_{part_scope.upper()}" if part_scope else ""),
             system_prompt_tokens=estimate_tokens(sys_p),
             user_prompt_tokens=estimate_tokens(usr_p),
             candidate_context_tokens=estimate_tokens("\n".join(cand_lines)),
@@ -1022,7 +1049,7 @@ class ContextBuilder:
             memory_context_tokens=estimate_tokens(planning_context.memory_summary[:140]) if planning_context.memory_summary else 0,
             weather_context_tokens=estimate_tokens(w_line),
             total_estimated_input_tokens=est_in,
-            expected_output_tokens=min(max_out, 550 if concise_retry else 680),
+            expected_output_tokens=min(max_out, 550 if (concise_retry or part_scope) else 850),
             max_output_tokens=max_out,
             total_request_tokens=est_in + max_out,
             compression_level="minimal" if concise_retry else compression_level,
