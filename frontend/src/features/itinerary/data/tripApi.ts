@@ -71,6 +71,7 @@ interface ActivityDto {
   location: string;
   estimated_cost: number;
   category?: string | null;
+  display_category?: string | null;
   reason?: string | null;
   meal_type?: string | null;
   food_query?: string | null;
@@ -192,6 +193,7 @@ export function toTrip(dto: TripDto): Trip {
         location: a.location,
         estimatedCost: a.estimated_cost,
         category: a.category,
+        displayCategory: a.display_category ?? null,
         reason: a.reason,
         mealType: a.meal_type,
         foodQuery: a.food_query,

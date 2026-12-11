@@ -297,15 +297,23 @@ class ReMAPEngine:
                 }
 
         # Deterministic cluster & preference fill for any missing days or under-allocated days
+        # Separate urban city attractions vs distant excursions (>30 km) so excursions get
+        # dedicated light/full-day treatment instead of being mixed into city afternoons.
         clusters = getattr(planning_context, "geo_clusters", None) or []
         alias_for_pid = candidate_aliases.get("alias_for_pid") or {}
-        remaining_ordered = [
-            al for al, cand in all_attrs
-            if al not in used_aliases and str(cand.get("category") or "").lower() not in disliked
-        ]
-        # Fallback if disliked filtered everything
-        if not remaining_ordered:
-            remaining_ordered = [al for al, _ in all_attrs if al not in used_aliases]
+        remaining_city: list[str] = []
+        remaining_excursion: list[str] = []
+        for al, cand in all_attrs:
+            if al in used_aliases or str(cand.get("category") or "").lower() in disliked:
+                continue
+            if cand.get("is_excursion"):
+                remaining_excursion.append(al)
+            else:
+                remaining_city.append(al)
+        if not remaining_city and not remaining_excursion:
+            for al, cand in all_attrs:
+                if al not in used_aliases:
+                    (remaining_excursion if cand.get("is_excursion") else remaining_city).append(al)
 
         for d_num in range(1, num_days + 1):
             slot = day_map.get(d_num)
@@ -324,9 +332,19 @@ class ReMAPEngine:
                 }
                 day_map[d_num] = slot
 
-            # Seed from matching cluster first if < 3 attractions allocated
+            is_excursion_day = any(bool(by_alias.get(al, {}).get("is_excursion")) for al in slot["attraction_ids"])
+            if not is_excursion_day:
+                is_excursion_day = any(
+                    isinstance(cl, dict)
+                    and cl.get("is_excursion")
+                    and (cl.get("suggested_day") == d_num or cl.get("cluster_id") == slot["cluster_id"])
+                    for cl in clusters
+                )
+            target_stops = 2 if is_excursion_day else 4
+
+            # Seed from matching cluster first
             for cl in clusters:
-                if len(slot["attraction_ids"]) >= 4:
+                if len(slot["attraction_ids"]) >= target_stops:
                     break
                 if isinstance(cl, dict) and (cl.get("suggested_day") == d_num or cl.get("cluster_id") == slot["cluster_id"]):
                     for pid in (cl.get("place_ids") or []):
@@ -334,13 +352,20 @@ class ReMAPEngine:
                         if al and al not in used_aliases:
                             used_aliases.add(al)
                             slot["attraction_ids"].append(al)
-                            if al in remaining_ordered:
-                                remaining_ordered.remove(al)
-                        if len(slot["attraction_ids"]) >= 4:
+                            if al in remaining_city:
+                                remaining_city.remove(al)
+                            if al in remaining_excursion:
+                                remaining_excursion.remove(al)
+                        if len(slot["attraction_ids"]) >= target_stops:
                             break
 
-            while len(slot["attraction_ids"]) < 3 and remaining_ordered:
-                nxt = remaining_ordered.pop(0)
+            while len(slot["attraction_ids"]) < (1 if is_excursion_day else 3):
+                pool_src = remaining_excursion if (is_excursion_day and remaining_excursion) else (
+                    remaining_city if remaining_city else remaining_excursion
+                )
+                if not pool_src:
+                    break
+                nxt = pool_src.pop(0)
                 used_aliases.add(nxt)
                 slot["attraction_ids"].append(nxt)
 

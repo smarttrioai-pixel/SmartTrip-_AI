@@ -619,6 +619,38 @@ def deduplicate_candidates_smart(
 # Geographical clustering
 # ---------------------------------------------------------------------------
 
+EXCURSION_DISTANCE_KM = 30.0
+
+
+def is_distant_excursion(
+    lat: float | None,
+    lon: float | None,
+    center_lat: float | None,
+    center_lon: float | None,
+    *,
+    threshold_km: float = EXCURSION_DISTANCE_KM,
+) -> tuple[bool, float]:
+    """Return (is_excursion, distance_km) when a venue lies outside the urban corridor."""
+    if None in (lat, lon, center_lat, center_lon):
+        return False, 0.0
+    dist_km = haversine_km(float(center_lat), float(center_lon), float(lat), float(lon))
+    return dist_km > threshold_km, round(dist_km, 2)
+
+
+def estimate_travel_minutes(dist_km: float) -> int:
+    """
+    Estimate realistic road travel time (minutes) between stops:
+      - <= 1.2 km: urban walk/short hop (~5–10 min)
+      - <= 20 km: urban/suburban corridor (~22 km/h + 5 min buffer)
+      - > 20 km: regional highway / ghat excursion (~34 km/h + 10 min buffer, uncapped)
+    """
+    if dist_km <= 0.2:
+        return 5
+    if dist_km <= 20.0:
+        return max(5, round((dist_km / 22.0) * 60.0) + 5)
+    return max(35, round((dist_km / 34.0) * 60.0) + 10)
+
+
 def cluster_attractions_geographically(
     candidates: list[PlaceCandidate],
     *,
@@ -628,44 +660,57 @@ def cluster_attractions_geographically(
     max_cluster_radius_km: float = 6.0,
 ) -> list[dict[str, Any]]:
     """
-    Group verified attraction candidates by spatial proximity (~6 km radius clusters)
-    so daily itineraries cover one geographical zone/corridor at a time rather than
-    zigzagging 20+ km back and forth.
+    Group verified attraction candidates into:
+      - City / suburban proximity corridors (~6 km radius inside 30 km of center)
+      - Dedicated Distant Excursions (> 30 km from city center, e.g. hill/cave day trips)
+    Prevents excursions from being merged into packed city afternoon clusters.
     """
     if not candidates:
         return []
 
-    clusters: list[dict[str, Any]] = []
+    city_cands: list[PlaceCandidate] = []
+    excursion_cands: list[PlaceCandidate] = []
     for c in candidates:
-        best_idx: int | None = None
-        best_dist = float("inf")
-        for idx, cl in enumerate(clusters):
-            d = haversine_km(cl["center_lat"], cl["center_lon"], c.lat, c.lon)
-            if d <= max_cluster_radius_km and d < best_dist:
-                best_dist = d
-                best_idx = idx
-
-        if best_idx is None:
-            clusters.append({
-                "center_lat": c.lat,
-                "center_lon": c.lon,
-                "items": [c],
-            })
+        is_exc, _ = is_distant_excursion(c.lat, c.lon, center_lat, center_lon)
+        if is_exc:
+            excursion_cands.append(c)
         else:
-            cl = clusters[best_idx]
-            cl["items"].append(c)
-            n = len(cl["items"])
-            cl["center_lat"] = sum(x.lat for x in cl["items"]) / n
-            cl["center_lon"] = sum(x.lon for x in cl["items"]) / n
+            city_cands.append(c)
 
-    # Sort clusters by total relevance/popularity first so top clusters map to primary days
-    clusters.sort(
+    def _group(subset: list[PlaceCandidate], radius_km: float) -> list[dict[str, Any]]:
+        grp: list[dict[str, Any]] = []
+        for c in subset:
+            best_idx: int | None = None
+            best_dist = float("inf")
+            for idx, cl in enumerate(grp):
+                d = haversine_km(cl["center_lat"], cl["center_lon"], c.lat, c.lon)
+                if d <= radius_km and d < best_dist:
+                    best_dist = d
+                    best_idx = idx
+            if best_idx is None:
+                grp.append({"center_lat": c.lat, "center_lon": c.lon, "items": [c]})
+            else:
+                cl = grp[best_idx]
+                cl["items"].append(c)
+                n = len(cl["items"])
+                cl["center_lat"] = sum(x.lat for x in cl["items"]) / n
+                cl["center_lon"] = sum(x.lon for x in cl["items"]) / n
+        return grp
+
+    city_clusters = _group(city_cands, max_cluster_radius_km)
+    city_clusters.sort(
         key=lambda cl: (len(cl["items"]) >= 2, sum(x.tourist_relevance for x in cl["items"])),
         reverse=True,
     )
+    exc_clusters = _group(excursion_cands, 15.0)
+    exc_clusters.sort(
+        key=lambda cl: sum(x.tourist_relevance for x in cl["items"]),
+        reverse=True,
+    )
 
+    combined = [(cl, False) for cl in city_clusters] + [(cl, True) for cl in exc_clusters]
     formatted: list[dict[str, Any]] = []
-    for i, cl in enumerate(clusters[:max(num_days + 2, 4)], start=1):
+    for i, (cl, is_exc) in enumerate(combined[:max(num_days + 3, 5)], start=1):
         items: list[PlaceCandidate] = cl["items"]
         dist_city = round(haversine_km(center_lat, center_lon, cl["center_lat"], cl["center_lon"]), 1)
         cat_counts: dict[str, int] = {}
@@ -675,16 +720,24 @@ def cluster_attractions_geographically(
         top_cats = ", ".join(
             k for k, _ in sorted(cat_counts.items(), key=lambda kv: kv[1], reverse=True)[:2]
         )
-        zone_tag = "Central / Nearby" if dist_city <= 6.0 else (
-            "Mid-Radius Corridor" if dist_city <= 14.0 else "Excursion Corridor"
-        )
+        if is_exc:
+            zone_tag = "Distant Full-Day Excursion"
+        elif dist_city <= 6.0:
+            zone_tag = "Central / Nearby"
+        elif dist_city <= 15.0:
+            zone_tag = "Mid-Radius Corridor"
+        else:
+            zone_tag = "Outer City Corridor"
         formatted.append({
             "cluster_id": f"cluster_{i}",
+            "cluster_type": "excursion" if is_exc else "city_corridor",
+            "is_excursion": is_exc,
             "suggested_day": ((i - 1) % max(num_days, 1)) + 1,
             "label": f"{zone_tag} (~{dist_city} km) — {top_cats or 'sightseeing'}",
             "center_lat": round(cl["center_lat"], 5),
             "center_lon": round(cl["center_lon"], 5),
             "distance_from_city_km": dist_city,
+            "one_way_travel_minutes": estimate_travel_minutes(dist_city),
             "places": [x.name for x in items[:8]],
             "place_ids": [x.place_id for x in items[:8] if x.place_id],
             "categories": cat_counts,

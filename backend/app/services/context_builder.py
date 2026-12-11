@@ -830,8 +830,9 @@ class ContextBuilder:
                 "You are SmartTrip AI's Stage-A Trip Architect. Output ONLY valid JSON matching "
                 "{days:[{day_number,theme,cluster_id,attraction_ids,meal_focus}],estimated_total_cost}.\n"
                 "Rules: Allocate 3-5 unique attraction candidate IDs from VERIFIED CANDIDATE PLACES "
-                "per full day grouped by GEO CLUSTERS. Never repeat attraction_ids across days. "
-                "No descriptions or invented places."
+                "per city day grouped by GEO CLUSTERS. Dedicate a separate day for any [EXCURSION] "
+                "destination (1-2 excursion stops only); NEVER mix distant excursions into packed city days. "
+                "Never repeat attraction_ids across days. No descriptions or invented places."
             )
 
         attrs: list[tuple[str, dict[str, Any]]] = list(candidate_aliases.get("attractions") or [])
@@ -842,7 +843,8 @@ class ContextBuilder:
             tier = str(p.get("tourism_tier") or "major")
             cat = str(p.get("category") or "sights")
             prov = str(p.get("source") or "google")
-            pool_lines.append(f"{alias}: {p['name']} [{cat}|{tier}|{prov}]")
+            exc_tag = f"|EXCURSION~{p.get('distance_from_center_km', 35)}km" if p.get("is_excursion") else ""
+            pool_lines.append(f"{alias}: {p['name']} [{cat}|{tier}|{prov}{exc_tag}]")
 
         clusters = getattr(planning_context, "geo_clusters", None) or []
         cl_lines: list[str] = []
@@ -941,9 +943,11 @@ class ContextBuilder:
             "You are SmartTrip AI's Daily Planner. Output ONLY valid JSON matching "
             "{day_number,title,activities:[{name,category,meal_type,start_time,end_time,description,candidate_id}]}.\n"
             f"Rules: {scope_rule}Plan Day {day_number} ONLY (up to {max_acts} items total: 3-5 attractions from "
-            "VERIFIED CANDIDATE PLACES + breakfast, lunch, dinner category='meal'). "
+            "VERIFIED CANDIDATE PLACES + 3 DIFFERENT restaurants for breakfast, lunch, dinner category='meal'). "
+            "Pick DISTINCT restaurants (never repeat any restaurant within this day or from prior days). "
+            "Respect any closing times noted (finish visit >= 30 mins before closing). "
             "Use exact candidate_id from list below; set start_time/end_time in 24h HH:MM chronological order; "
-            "keep each description 1 concise factual sentence (<=14 words); NEVER invent places or coordinates; "
+            "write concise factual 1-2 sentence descriptions highlighting what visitors experience (never invent history); "
             f"transport='{request.transport or 'any'}' (no airport transfer unless 'flight')."
         )
 
@@ -960,40 +964,78 @@ class ContextBuilder:
             elif raw_id in by_pid:
                 assigned_aliases.append(str(by_pid[raw_id]["_alias"]))
 
-        # Include assigned attractions + up to 2 unused backups
+        # Include assigned attractions + up to 2 unused non-excursion backups
         day_attr_pairs: list[tuple[str, dict[str, Any]]] = [
             (al, by_alias[al]) for al in assigned_aliases if al in by_alias
         ]
-        backups_needed = 0 if concise_retry else 2
+        day_has_excursion = any(bool(cand.get("is_excursion")) for _, cand in day_attr_pairs)
+        backups_needed = 0 if (concise_retry or day_has_excursion) else 2
         for al, cand in all_attrs:
             if backups_needed <= 0:
                 break
             pid = str(cand.get("place_id") or "")
-            if al not in assigned_aliases and al not in excluded and pid not in excluded:
+            if (
+                al not in assigned_aliases
+                and al not in excluded
+                and pid not in excluded
+                and not cand.get("is_excursion")
+            ):
                 day_attr_pairs.append((al, cand))
                 backups_needed -= 1
 
-        rest_cap = 3 if concise_retry or compression_level == "minimal" else 6
-        day_rest_pairs = [
+        # Compute day centroid for proximity-aware restaurant rotation
+        pts = [
+            (float(p["lat"]), float(p["lon"]))
+            for _, p in day_attr_pairs
+            if isinstance(p.get("lat"), (int, float)) and isinstance(p.get("lon"), (int, float))
+        ]
+        c_lat = sum(x[0] for x in pts) / len(pts) if pts else planning_context.lat
+        c_lon = sum(x[1] for x in pts) / len(pts) if pts else planning_context.lon
+
+        rest_cap = 4 if concise_retry or compression_level == "minimal" else 8
+        unused_rests = [
             (al, r) for al, r in all_rests
             if al not in excluded and str(r.get("place_id") or "") not in excluded
-        ][:rest_cap]
-        if not day_rest_pairs:
-            day_rest_pairs = all_rests[:rest_cap]
+        ]
+        # Prefer restaurants nearest this day's attractions, breaking ties by rotated pool order
+        if c_lat is not None and c_lon is not None and len(unused_rests) > rest_cap:
+            def _rest_sort_key(pair: tuple[str, dict[str, Any]]) -> tuple[float, int]:
+                r = pair[1]
+                r_lat, r_lon = r.get("lat"), r.get("lon")
+                if isinstance(r_lat, (int, float)) and isinstance(r_lon, (int, float)):
+                    d = ((float(r_lat) - float(c_lat)) ** 2 + (float(r_lon) - float(c_lon)) ** 2) ** 0.5
+                    return (round(d * 111.0, 1), 0)
+                return (999.0, 1)
+            unused_rests = sorted(unused_rests, key=_rest_sort_key)
+
+        day_rest_pairs = unused_rests[:rest_cap]
+        if len(day_rest_pairs) < 3 and all_rests:
+            # Rotated slice across full pool only when unused pool is exhausted
+            offset = ((day_number - 1) * 3) % len(all_rests)
+            rotated = all_rests[offset:] + all_rests[:offset]
+            seen_al = {al for al, _ in day_rest_pairs}
+            for al, r in rotated:
+                if al not in seen_al:
+                    day_rest_pairs.append((al, r))
+                    seen_al.add(al)
+                if len(day_rest_pairs) >= rest_cap:
+                    break
 
         cand_lines: list[str] = ["=== VERIFIED CANDIDATE PLACES (pick using candidate_id) ==="]
         for al, p in day_attr_pairs:
-            cat = str(p.get("category") or "sights")
+            cat = str(p.get("display_category") or p.get("category") or "sights")
             prov = str(p.get("source") or "google")
             ver = "verified" if (p.get("verification") or {}).get("identity_verified", prov == "google") else "loc_match"
             tier = str(p.get("tourism_tier") or "major")
-            hrs = self._compact_hours_hint(p.get("opening_hours")) if not concise_retry else ""
+            hrs = self._compact_hours_hint(p.get("opening_hours"))
             hrs_bit = f" | {hrs}" if hrs else ""
-            cand_lines.append(f"{al}: {p['name']} [{cat}|{tier}|{ver}]{hrs_bit}")
+            exc_bit = f" | EXCURSION~{p.get('distance_from_center_km')}km" if p.get("is_excursion") else ""
+            cand_lines.append(f"{al}: {p['name']} [{cat}|{tier}|{ver}{exc_bit}]{hrs_bit}")
         for al, r in day_rest_pairs:
             prov = str(r.get("source") or "google")
             ver = "verified" if (r.get("verification") or {}).get("identity_verified", prov == "google") else "loc_match"
-            cand_lines.append(f"{al}: {r['name']} [meal|{ver}]")
+            price_bit = f"|{r['price_range']}" if r.get("price_range") else ""
+            cand_lines.append(f"{al}: {r['name']} [meal|{ver}{price_bit}]")
 
         # Day-specific weather ONLY if available (omit completely if unavailable)
         w_line = ""

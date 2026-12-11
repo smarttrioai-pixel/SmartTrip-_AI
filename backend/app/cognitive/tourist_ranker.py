@@ -472,6 +472,15 @@ class TouristRanker:
                 score += 0.08
             if is_snack_kiosk_for_main_meal(c.name, meal_type, food_query):
                 score -= 0.65
+            # Slight diversity nudge against hotel lobby restaurants dominating all 5 days
+            t_low = {t.lower() for t in (c.types or [])}
+            n_low = (c.name or "").lower()
+            is_hotel_dining = bool(
+                (t_low & {"lodging", "hotel", "resort_hotel"})
+                or any(h in n_low for h in ("welcomcafe", "novotel", "radisson", "marriott", "taj ", "park hotel", "hotel restaurant"))
+            )
+            if is_hotel_dining:
+                score -= 0.14
             if c.place_id in used:
                 score -= DUPLICATE_PENALTY
 

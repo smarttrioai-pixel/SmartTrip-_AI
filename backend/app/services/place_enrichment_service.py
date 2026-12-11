@@ -796,6 +796,7 @@ class PlaceEnrichmentService:
                 dest_lat=dest_lat,
                 dest_lon=dest_lon,
                 food_query=food_query,
+                limit=max(20, min(30, num_days * 6)),
             ),
         )
 
@@ -855,7 +856,7 @@ class PlaceEnrichmentService:
             center_lon=dest_lon,
         )
 
-        rest_limit = min(15, max(8, num_days * 4))
+        rest_limit = min(30, max(12, num_days * 5))
         if restaurants:
             restaurants, _ = deduplicate_candidates_smart(restaurants)
             restaurants = self._ranker.score_restaurant_candidates(
@@ -1046,6 +1047,7 @@ class PlaceEnrichmentService:
         dest_lon: float,
         food_query: str,
         meal_type: str | None = None,
+        limit: int = 20,
     ) -> list[PlaceCandidate]:
         candidates: list[PlaceCandidate] = []
         effective_query = food_query or f"restaurant {destination}"
@@ -1055,24 +1057,37 @@ class PlaceEnrichmentService:
         if self._google_enabled:
             try:
                 if isinstance(self._google, GooglePlacesProvider):
-                    raw = await self._google.search_restaurants(
-                        lat=dest_lat,
-                        lon=dest_lon,
-                        food_query=effective_query,
-                        meal_type=meal_type,
-                        radius_m=MEAL_RADIUS_M,
-                        limit=20,
+                    queries_to_run = [(effective_query, meal_type)]
+                    if limit > 20:
+                        queries_to_run.append((f"popular local dining tiffins and family restaurants {destination}", None))
+                    batches = await asyncio.gather(
+                        *(
+                            self._google.search_restaurants(
+                                lat=dest_lat,
+                                lon=dest_lon,
+                                food_query=q,
+                                meal_type=mt,
+                                radius_m=MEAL_RADIUS_M,
+                                limit=20,
+                            )
+                            for q, mt in queries_to_run
+                        ),
+                        return_exceptions=True,
                     )
+                    raw: list[PlaceCandidate] = []
+                    for b in batches:
+                        if isinstance(b, list):
+                            raw.extend(b)
                 else:
                     raw = await self._google.search_restaurants(
                         lat=dest_lat,
                         lon=dest_lon,
                         food_query=effective_query,
                         radius_m=MEAL_RADIUS_M,
-                        limit=20,
+                        limit=min(limit, 25),
                     )
                 if raw:
-                    candidates = raw
+                    candidates, _ = deduplicate_candidates_smart(raw)
             except Exception as exc:
                 logger.warning("Google restaurant search failed for %r: %s", destination, exc)
 

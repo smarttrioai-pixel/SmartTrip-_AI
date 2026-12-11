@@ -78,6 +78,7 @@ export interface Activity {
   location: string;
   estimatedCost: number;
   category?: string | null;
+  displayCategory?: string | null;
   reason?: string | null;
   mealType?: string | null;
   foodQuery?: string | null;

@@ -387,8 +387,8 @@ class SCIFOrchestrator:
 
         if isinstance(places_res, dict) and "_error" not in places_res:
             from urllib.parse import quote
-            from app.cognitive.destination_intelligence import build_verification_info
-            from app.cognitive.place_consistency import classify_place_category
+            from app.cognitive.destination_intelligence import build_verification_info, is_distant_excursion
+            from app.cognitive.place_consistency import classify_experience_category, classify_place_category
 
             def _serialize_cand(c, *, is_meal: bool = False) -> dict:
                 canon_cat = classify_place_category(
@@ -397,6 +397,10 @@ class SCIFOrchestrator:
                     is_meal=is_meal,
                     place_name=c.name,
                 )
+                disp_cat = classify_experience_category(
+                    c.types, place_name=c.name, canonical_category=canon_cat
+                )
+                is_exc, dist_km = (False, 0.0) if is_meal else is_distant_excursion(c.lat, c.lon, lat, lon)
                 extra = getattr(c, "extra", None) or {}
                 photo_ref = getattr(c, "photo_reference", None)
                 image_url = (
@@ -407,6 +411,9 @@ class SCIFOrchestrator:
                     "place_id": c.place_id,
                     "name": c.name,
                     "category": canon_cat,
+                    "display_category": disp_cat,
+                    "is_excursion": is_exc,
+                    "distance_from_center_km": dist_km,
                     "types": c.types[:4],
                     "address": c.address,
                     "lat": c.lat,

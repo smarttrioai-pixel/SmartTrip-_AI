@@ -73,6 +73,7 @@ class Activity(BaseModel):
     location: str
     estimated_cost: float
     category: str | None = None
+    display_category: str | None = None  # Heritage & History | Museums | Beaches & Coastal | ...
     reason: str | None = None
     meal_type: str | None = None
     food_query: str | None = None

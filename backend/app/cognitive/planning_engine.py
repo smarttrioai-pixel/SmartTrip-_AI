@@ -97,16 +97,23 @@ from app.cognitive.live_context import (
     LiveContext,
     PipelineStage,
 )
-from app.cognitive.live_context_engine import LiveContextEngine
+from app.cognitive.live_context_engine import LiveContextEngine, evaluate_visit_window
 from app.cognitive.memory_engine import MemoryEngine
 from app.cognitive.destination_intelligence import (
     are_near_duplicate_places,
     build_verification_info,
+    classify_meal_role,
+    estimate_travel_minutes,
+    is_distant_excursion,
+    is_snack_kiosk_for_main_meal,
 )
 from app.cognitive.place_consistency import (
     PlaceConsistencyValidator,
+    build_grounded_activity_description,
+    classify_experience_category,
     classify_place_category,
     get_place_consistency_validator,
+    is_generic_description,
 )
 from app.integrations.place_provider import PlaceCandidate
 from app.cognitive.recommendation_engine import RecommendationEngine
@@ -230,7 +237,22 @@ def _build_backfill_activity(cand: dict, destination: str, time_str: str) -> dic
         tourism_relevance_verified=(cand.get("tourism_tier") != "low_value_or_generic"),
     )
     is_identity_verified = bool(ver_info.get("identity_verified"))
-    desc_prefix = "a verified" if is_identity_verified else "a location-matched"
+    disp_cat = cand.get("display_category") or classify_experience_category(
+        place_types, place_name=name, canonical_category=canon_cat
+    )
+    dur_min = 180 if cand.get("is_excursion") else 90
+    rich_desc = build_grounded_activity_description(
+        place_name=name,
+        types=place_types,
+        destination=destination,
+        canonical_category=canon_cat,
+        display_category=disp_cat,
+        rating=rating,
+        reviews_count=cand.get("user_ratings_total"),
+        address=addr,
+        opening_hours=cand.get("opening_hours"),
+        duration_minutes=dur_min,
+    )
 
     return {
         "id": str(uuid.uuid4()),
@@ -238,11 +260,12 @@ def _build_backfill_activity(cand: dict, destination: str, time_str: str) -> dic
         "title": name,
         "slot_intent": f"Visit {name}",
         "place_query": f"{name} {destination}",
-        "description": f"Explore {name}, {desc_prefix} {canon_cat} attraction in {destination}{rating_note}.",
+        "description": rich_desc,
         "location": addr,
         "category": canon_cat,
+        "display_category": disp_cat,
         "estimated_cost": 0.0,
-        "preferred_duration_minutes": 90,
+        "preferred_duration_minutes": dur_min,
         "reason": f"Top-rated {canon_cat} spot in {destination} added to balance the day's sightseeing.",
         "verified": is_identity_verified,
         "verification": ver_info,
@@ -415,6 +438,11 @@ def _build_enrichment_from_pre_cand(cand: dict, *, is_meal: bool, destination: s
         "opening_hours": cand.get("opening_hours"),
         "place_types": place_types,
         "category": canon_cat,
+        "display_category": cand.get("display_category") or classify_experience_category(
+            place_types, place_name=name, canonical_category=canon_cat
+        ),
+        "is_excursion": bool(cand.get("is_excursion", False)),
+        "distance_from_center_km": cand.get("distance_from_center_km"),
         "canonical_category": canon_cat,
         "phone_number": cand.get("phone_number"),
         "price_range": cand.get("price_range"),
@@ -436,6 +464,8 @@ def _validate_staged_daily_output(
     candidate_aliases: dict,
     used_aliases: set[str],
     used_attraction_names: set[str],
+    used_restaurant_aliases: set[str] | None = None,
+    used_restaurant_names: set[str] | None = None,
     day_theme: str = "",
 ) -> tuple[dict | None, str | None]:
     """Validate compact Stage B day JSON and map activities to internal schema without duplicates."""
@@ -465,9 +495,35 @@ def _validate_staged_daily_output(
             or (pre_cand is not None and bool(pre_cand.get("_is_meal")))
         )
 
-        # Deduplicate attractions across days using candidate alias + normalized name
+        # Deduplicate attractions across days AND substitute unused restaurants when meals repeat
         norm_name = name.lower().strip()
-        if not is_meal:
+        if is_meal and used_restaurant_aliases is not None and used_restaurant_names is not None:
+            all_rests = candidate_aliases.get("restaurants") or []
+            if pre_cand is not None:
+                r_alias = str(pre_cand.get("_alias") or "")
+                r_cname = str(pre_cand.get("name") or norm_name).lower().strip()
+                if (r_alias and r_alias in used_restaurant_aliases) or r_cname in used_restaurant_names:
+                    for cand_al, cand_r in all_rests:
+                        cn = str(cand_r.get("name") or "").lower().strip()
+                        if cand_al not in used_restaurant_aliases and cn not in used_restaurant_names:
+                            pre_cand = cand_r
+                            name = str(cand_r.get("name") or name)
+                            norm_name = cn
+                            break
+                used_restaurant_aliases.add(str(pre_cand.get("_alias") or r_alias))
+                used_restaurant_names.add(str(pre_cand.get("name") or norm_name).lower().strip())
+            else:
+                if norm_name in used_restaurant_names and all_rests:
+                    for cand_al, cand_r in all_rests:
+                        cn = str(cand_r.get("name") or "").lower().strip()
+                        if cand_al not in used_restaurant_aliases and cn not in used_restaurant_names:
+                            pre_cand = cand_r
+                            name = str(cand_r.get("name") or name)
+                            norm_name = cn
+                            used_restaurant_aliases.add(cand_al)
+                            break
+                used_restaurant_names.add(norm_name)
+        elif not is_meal:
             if pre_cand is not None:
                 alias = str(pre_cand.get("_alias") or "")
                 cname = str(pre_cand.get("name") or norm_name).lower().strip()
@@ -664,17 +720,15 @@ def _validate_and_space_day_schedule(days: list[dict], destination: str) -> list
                 and isinstance(lon, (int, float))
             ):
                 dist_km = _haversine_km(float(prev_lat), float(prev_lon), float(lat), float(lon))
-                travel_min = max(5, min(90, round((dist_km / 25.0) * 60) + 5))
-                if act.get("travel_time_minutes") is None:
-                    act["travel_time_minutes"] = travel_min
+                travel_min = estimate_travel_minutes(dist_km)
+                act["travel_time_minutes"] = travel_min
                 if act.get("travel_mode") is None:
                     act["travel_mode"] = "walk" if dist_km <= 1.2 else "drive"
-                if act.get("distance_km") is None:
-                    act["distance_km"] = round(dist_km, 2)
+                act["distance_km"] = round(dist_km, 2)
                 if dist_km > 40.0:
                     logger.warning(
-                        "GEO_FEASIBILITY_WARNING destination=%r title=%r dist_km=%.1f",
-                        destination, act.get("title"), dist_km,
+                        "GEO_FEASIBILITY_WARNING destination=%r title=%r dist_km=%.1f travel_min=%d",
+                        destination, act.get("title"), dist_km, travel_min,
                     )
 
             start_min = _time_key(str(act.get("time") or ""))
@@ -693,6 +747,438 @@ def _validate_and_space_day_schedule(days: list[dict], destination: str) -> list
                 prev_lat, prev_lon = float(lat), float(lon)
 
     return sort_activities_in_days(days)
+
+
+def _apply_candidate_to_activity(
+    activity: dict,
+    cand: dict,
+    destination: str,
+    *,
+    is_meal: bool = False,
+    meal_type: str | None = None,
+) -> None:
+    """Hydrate or swap an activity in-place from a verified candidate dict without fabricating data."""
+    enr = _build_enrichment_from_pre_cand(cand, is_meal=is_meal, destination=destination)
+    name = str(cand.get("name") or activity.get("title") or "")
+    place_types = list(cand.get("types") or [])
+    canon_cat = "meal" if is_meal else classify_place_category(
+        place_types,
+        fallback_category=str(cand.get("category") or activity.get("category") or "sights"),
+        is_meal=False,
+        place_name=name,
+    )
+    disp_cat = cand.get("display_category") or classify_experience_category(
+        place_types, place_name=name, canonical_category=canon_cat
+    )
+    ver_info = enr.get("verification") or {}
+    provider = str(enr.get("provider_used") or enr.get("source") or "unknown")
+    pid = enr.get("source_id") or enr.get("place_id")
+
+    if is_meal:
+        label = str(meal_type or activity.get("meal_type") or "").title()
+        activity["title"] = f"{label} at {name}" if label else name
+        activity["category"] = "meal"
+        activity["display_category"] = "Food & Dining"
+        rating = enr.get("rating")
+        price_range = enr.get("price_range")
+        addr = enr.get("address")
+        bits = [
+            f"{label or 'Dine'} at {name}, a verified dining venue in {destination}."
+            if provider == "google"
+            else f"{label or 'Dine'} at {name} in {destination}."
+        ]
+        if isinstance(rating, (int, float)):
+            bits.append(f"Rated {rating:.1f}/5 on Google Maps.")
+        if price_range:
+            bits.append(f"Price level: {price_range}.")
+        if addr:
+            bits.append(f"Area: {addr}.")
+        activity["description"] = " ".join(bits)
+    else:
+        activity["title"] = name
+        activity["category"] = canon_cat
+        activity["display_category"] = disp_cat
+        dur_min = int(activity.get("preferred_duration_minutes") or (180 if cand.get("is_excursion") else 90))
+        activity["preferred_duration_minutes"] = dur_min
+        activity["description"] = build_grounded_activity_description(
+            place_name=name,
+            types=place_types,
+            destination=destination,
+            canonical_category=canon_cat,
+            display_category=disp_cat,
+            rating=enr.get("rating"),
+            reviews_count=enr.get("user_ratings_total"),
+            address=enr.get("address"),
+            opening_hours=enr.get("opening_hours"),
+            duration_minutes=dur_min,
+        )
+
+    activity["location"] = enr.get("address") or name
+    activity["place_enrichment"] = enr
+    activity["verified"] = bool(ver_info.get("identity_verified"))
+    activity["verification"] = ver_info
+    activity["place_provider"] = provider
+    activity["place_id"] = pid
+    activity["rating"] = enr.get("rating")
+    activity["user_ratings_total"] = enr.get("user_ratings_total")
+    activity["place_types"] = place_types
+    activity["phone_number"] = enr.get("phone_number")
+    activity["price_range"] = enr.get("price_range")
+    activity["photo_attributions"] = list(enr.get("photo_attributions") or [])
+    activity["tourism_tier"] = enr.get("tourism_tier")
+    activity["tourism_score"] = enr.get("tourism_score")
+    activity["website"] = enr.get("website")
+    activity["google_maps_url"] = enr.get("google_maps_url")
+    activity["business_status"] = enr.get("business_status")
+
+
+def _day_attraction_centroid(day: dict, fallback_lat: float | None, fallback_lon: float | None) -> tuple[float | None, float | None]:
+    pts = [
+        (float((a.get("place_enrichment") or {})["lat"]), float((a.get("place_enrichment") or {})["lon"]))
+        for a in day.get("activities", [])
+        if str(a.get("category") or "").lower() != "meal"
+        and isinstance((a.get("place_enrichment") or {}).get("lat"), (int, float))
+        and isinstance((a.get("place_enrichment") or {}).get("lon"), (int, float))
+    ]
+    if pts:
+        return sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
+    return fallback_lat, fallback_lon
+
+
+def _enforce_restaurant_diversity(
+    days: list[dict],
+    planning_ctx: CognitivePlanningContext,
+    destination: str,
+    *,
+    food_preference: str = "",
+) -> dict[str, int]:
+    """
+    Ensure distinct restaurants across all trip days whenever unused verified alternatives
+    exist in `planning_ctx.candidate_restaurants`. Prevents hotel-restaurant or venue cloning
+    across Days 1..5 while staying close to each day's attractions.
+    """
+    pool = [
+        c for c in (getattr(planning_ctx, "candidate_restaurants", None) or [])
+        if isinstance(c, dict) and c.get("name")
+        and c.get("business_status") not in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY")
+    ]
+    if not pool:
+        return {"swapped": 0, "unique_restaurants": 0, "limited_pool_reuse": 0}
+
+    used_pids: set[str] = set()
+    used_names: set[str] = set()
+    usage_counts: dict[str, int] = {}
+    swapped = 0
+    limited_reuse = 0
+
+    def _base_venue_name(act: dict) -> str:
+        enr = act.get("place_enrichment") or {}
+        raw = str(enr.get("matched_place_name") or act.get("title") or "")
+        for prefix in ("Breakfast At ", "Lunch At ", "Dinner At ", "Breakfast at ", "Lunch at ", "Dinner at "):
+            if raw.startswith(prefix):
+                raw = raw[len(prefix):]
+                break
+        return raw.strip().lower()
+
+    for day in days:
+        c_lat, c_lon = _day_attraction_centroid(day, planning_ctx.lat, planning_ctx.lon)
+        for act in day.get("activities", []):
+            if str(act.get("category") or "").lower() != "meal":
+                continue
+            pid = str(act.get("place_id") or (act.get("place_enrichment") or {}).get("source_id") or "")
+            vname = _base_venue_name(act)
+            already_used = (bool(pid) and pid in used_pids) or (bool(vname) and vname in used_names)
+            if not already_used:
+                if pid:
+                    used_pids.add(pid)
+                if vname:
+                    used_names.add(vname)
+                key = pid or vname
+                if key:
+                    usage_counts[key] = usage_counts.get(key, 0) + 1
+                continue
+
+            meal_type = str(act.get("meal_type") or "").lower()
+            unused = [
+                c for c in pool
+                if (not c.get("place_id") or str(c["place_id"]) not in used_pids)
+                and str(c["name"]).lower().strip() not in used_names
+                and not is_snack_kiosk_for_main_meal(str(c["name"]), meal_type or None, food_preference)
+            ]
+            if unused:
+                def _rest_pick_key(cand: dict) -> tuple[int, int, float, float]:
+                    c_role = classify_meal_role(str(cand.get("name") or ""), cand.get("types"))
+                    role_pen = 0
+                    if meal_type == "breakfast" and c_role in ("breakfast_tiffin", "cafe_coffee"):
+                        role_pen = -1
+                    elif meal_type in ("lunch", "dinner") and c_role == "cafe_coffee":
+                        role_pen = 1
+                    is_hotel = 1 if any(
+                        h in str(cand.get("name") or "").lower()
+                        for h in ("welcomcafe", "novotel", "radisson", "marriott", "taj ", "park hotel")
+                    ) else 0
+                    dist_km = 0.0
+                    if c_lat is not None and c_lon is not None and cand.get("lat") is not None and cand.get("lon") is not None:
+                        dist_km = _haversine_km(float(c_lat), float(c_lon), float(cand["lat"]), float(cand["lon"]))
+                    return (
+                        0 if cand.get("source") == "google" else 1,
+                        role_pen + is_hotel,
+                        round(dist_km, 1),
+                        -float(cand.get("rating") or 0.0),
+                    )
+
+                unused.sort(key=_rest_pick_key)
+                best = unused[0]
+                _apply_candidate_to_activity(act, best, destination, is_meal=True, meal_type=meal_type or None)
+                new_pid = str(best.get("place_id") or "")
+                new_name = str(best.get("name") or "").lower().strip()
+                if new_pid:
+                    used_pids.add(new_pid)
+                if new_name:
+                    used_names.add(new_name)
+                key = new_pid or new_name
+                usage_counts[key] = usage_counts.get(key, 0) + 1
+                swapped += 1
+            else:
+                # Pool genuinely exhausted: flag graceful reuse transparently
+                act["restaurant_reused_limited_pool"] = True
+                limited_reuse += 1
+
+    return {
+        "swapped": swapped,
+        "unique_restaurants": len(used_names | used_pids),
+        "limited_pool_reuse": limited_reuse,
+    }
+
+
+def _resolve_distant_excursions(
+    days: list[dict],
+    planning_ctx: CognitivePlanningContext,
+    used_place_ids: set[str],
+    dest_lat: float | None,
+    dest_lon: float | None,
+    destination: str,
+    disliked_cats: set[str],
+) -> int:
+    """
+    Prevent distant excursions (>30 km, e.g. Borra Caves ~90 km) from being scheduled
+    late afternoon inside a packed city sightseeing day.
+    """
+    if dest_lat is None or dest_lon is None:
+        return 0
+    pool = list(getattr(planning_ctx, "candidate_attractions", None) or [])
+    adjustments = 0
+
+    for day in days:
+        acts = day.get("activities", [])
+        attractions = [a for a in acts if str(a.get("category") or "").lower() != "meal"]
+        excursion_acts: list[tuple[dict, float]] = []
+        city_acts: list[dict] = []
+        for a in attractions:
+            enr = a.get("place_enrichment") or {}
+            is_exc, d_km = is_distant_excursion(enr.get("lat"), enr.get("lon"), dest_lat, dest_lon)
+            if is_exc or enr.get("is_excursion"):
+                excursion_acts.append((a, d_km or float(enr.get("distance_from_center_km") or 35.0)))
+            else:
+                city_acts.append(a)
+
+        if not excursion_acts:
+            continue
+
+        # If mixed with >= 2 central city attractions OR scheduled late (>= 1:30 PM on a multi-stop day)
+        for exc_act, d_km in excursion_acts:
+            start_min = _time_key(str(exc_act.get("time") or "09:00 AM"))
+            packed_city_day = len(city_acts) >= 2
+            late_slot = start_min >= (13 * 60 + 30) and len(attractions) >= 2
+            if not (packed_city_day or late_slot):
+                # Standalone light excursion day: guarantee morning start + generous duration
+                if start_min > 10 * 60 + 30:
+                    exc_act["time"] = "09:00 AM"
+                exc_act["preferred_duration_minutes"] = max(180, int(exc_act.get("preferred_duration_minutes") or 180))
+                continue
+
+            c_lat, c_lon = _day_attraction_centroid(day, dest_lat, dest_lon)
+            unused_city = [
+                cand for cand in pool
+                if cand.get("place_id")
+                and str(cand["place_id"]) not in used_place_ids
+                and str(cand.get("category") or "").lower() != "meal"
+                and str(cand.get("category") or "").lower() not in disliked_cats
+                and cand.get("business_status") not in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY")
+                and not is_distant_excursion(cand.get("lat"), cand.get("lon"), dest_lat, dest_lon)[0]
+                and not cand.get("is_excursion")
+            ]
+            if unused_city:
+                unused_city.sort(
+                    key=lambda c: (
+                        0 if c.get("source") == "google" else 1,
+                        -float(c.get("tourism_score") or 0.0),
+                        _haversine_km(float(c_lat or dest_lat), float(c_lon or dest_lon), float(c["lat"]), float(c["lon"]))
+                        if (c.get("lat") is not None and c.get("lon") is not None)
+                        else 0.0,
+                    )
+                )
+                rep = unused_city[0]
+                old_pid = exc_act.get("place_id")
+                if old_pid:
+                    used_place_ids.discard(str(old_pid))
+                _apply_candidate_to_activity(exc_act, rep, destination, is_meal=False)
+                used_place_ids.add(str(rep["place_id"]))
+                logger.info(
+                    "EXCURSION_CONFLICT_RESOLVED replaced=%r (dist_km=%.1f) with=%r on packed city day",
+                    exc_act.get("title"), d_km, rep.get("name"),
+                )
+                adjustments += 1
+    return adjustments
+
+
+def _enforce_opening_hours_schedule(
+    days: list[dict],
+    start_date: date,
+    planning_ctx: CognitivePlanningContext,
+    used_place_ids: set[str],
+    destination: str,
+    dest_lat: float | None,
+    dest_lon: float | None,
+    disliked_cats: set[str],
+) -> int:
+    """
+    Check every scheduled activity's arrival + duration against verified opening hours.
+    Reschedules earlier if closing time overflows (e.g. 4:00 PM vs 4:30 PM close) or
+    replaces impossible closed stops with an open nearby candidate.
+    """
+    pool = list(getattr(planning_ctx, "candidate_attractions", None) or [])
+    fixes = 0
+
+    for day_idx, day in enumerate(days):
+        day_date = start_date + timedelta(days=day_idx)
+        acts = day.get("activities", [])
+        changed = False
+
+        for act in list(acts):
+            if str(act.get("category") or "").lower() == "meal":
+                continue
+            enr = act.get("place_enrichment") or {}
+            raw_hours = enr.get("opening_hours") or act.get("opening_hours")
+            if not raw_hours:
+                continue
+            dur_min = int(act.get("preferred_duration_minutes") or act.get("duration_minutes") or 75)
+            win = evaluate_visit_window(raw_hours, day_date, str(act.get("time") or "10:00 AM"), dur_min)
+            if win["status"] == "open" or win["status"] == "unknown":
+                continue
+
+            sug_time = win.get("suggested_time")
+            if win["status"] == "exceeds_closing" and sug_time:
+                logger.info(
+                    "OPENING_HOURS_RESCHEDULE place=%r old_time=%r suggested=%r reason=%r",
+                    act.get("title"), act.get("time"), sug_time, win["reason"],
+                )
+                act["time"] = sug_time
+                act["opening_hours_adjusted"] = True
+                changed = True
+                fixes += 1
+                continue
+
+            # Closed all day or no open window on this day -> swap with open unused attraction
+            open_replacements = []
+            for cand in pool:
+                pid = str(cand.get("place_id") or "")
+                if not pid or pid in used_place_ids:
+                    continue
+                if str(cand.get("category") or "").lower() in ("meal",) or str(cand.get("category") or "").lower() in disliked_cats:
+                    continue
+                if cand.get("business_status") in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
+                    continue
+                if cand.get("is_excursion"):
+                    continue
+                c_win = evaluate_visit_window(
+                    cand.get("opening_hours"), day_date, str(act.get("time") or "10:00 AM"), dur_min
+                )
+                if c_win["status"] in ("open", "unknown"):
+                    open_replacements.append(cand)
+            if open_replacements:
+                rep = open_replacements[0]
+                old_title = act.get("title")
+                old_pid = act.get("place_id")
+                if old_pid:
+                    used_place_ids.discard(str(old_pid))
+                _apply_candidate_to_activity(act, rep, destination, is_meal=False)
+                used_place_ids.add(str(rep["place_id"]))
+                logger.info(
+                    "OPENING_HOURS_REPLACED closed=%r (%s) with=%r",
+                    old_title, win["reason"], rep.get("name"),
+                )
+                changed = True
+                fixes += 1
+
+        if changed:
+            _validate_and_space_day_schedule([day], destination)
+            # Final re-verify after re-spacing: if shifting pushed another early-closing venue
+            # past its closing time, swap order cleanly with any later-closing attraction.
+            rechecked = day.get("activities", [])
+            attr_indices = [idx for idx, a in enumerate(rechecked) if str(a.get("category") or "").lower() != "meal"]
+            for idx in attr_indices:
+                a = rechecked[idx]
+                enr_a = a.get("place_enrichment") or {}
+                rh = enr_a.get("opening_hours") or a.get("opening_hours")
+                if not rh:
+                    continue
+                dur_a = int(a.get("preferred_duration_minutes") or 75)
+                w2 = evaluate_visit_window(rh, day_date, str(a.get("time") or "10:00 AM"), dur_a)
+                if w2["status"] in ("closed", "exceeds_closing"):
+                    # Swap time with earliest attraction whose venue remains open at the later time
+                    for earlier_idx in attr_indices:
+                        if earlier_idx == idx:
+                            continue
+                        b = rechecked[earlier_idx]
+                        if _time_key(str(b.get("time") or "")) < _time_key(str(a.get("time") or "")):
+                            t_early = b.get("time")
+                            t_late = a.get("time")
+                            b_rh = (b.get("place_enrichment") or {}).get("opening_hours")
+                            w_b_late = evaluate_visit_window(b_rh, day_date, str(t_late or ""), int(b.get("preferred_duration_minutes") or 75))
+                            w_a_early = evaluate_visit_window(rh, day_date, str(t_early or ""), dur_a)
+                            if w_a_early["status"] in ("open", "unknown") and w_b_late["status"] in ("open", "unknown"):
+                                a["time"], b["time"] = t_early, t_late
+                                break
+            sort_activities_in_days([day])
+
+    return fixes
+
+
+def _synthesize_day_title(day: dict, day_number: int, destination: str, dest_lat: float | None, dest_lon: float | None) -> str:
+    """
+    Build an accurate day title AFTER final scheduling strictly reflecting the day's
+    actual attractions, experience categories, and excursion vs urban zone.
+    """
+    attractions = [
+        a for a in day.get("activities", [])
+        if str(a.get("category") or "").lower() != "meal" and not a.get("scif_rejected")
+    ]
+    if not attractions:
+        return f"Day {day_number} — Relaxed Exploration in {destination}"
+
+    # Check if this day centers on a distant excursion
+    for a in attractions:
+        enr = a.get("place_enrichment") or {}
+        is_exc, _ = is_distant_excursion(enr.get("lat"), enr.get("lon"), dest_lat, dest_lon)
+        if is_exc or enr.get("is_excursion"):
+            lead = str(a.get("title") or "").strip()
+            exp_cat = str(a.get("display_category") or "Nature & Wildlife")
+            return f"Day {day_number} — {lead} Excursion ({exp_cat})"
+
+    cat_counts: dict[str, int] = {}
+    for a in attractions:
+        exp = str(a.get("display_category") or classify_experience_category(
+            a.get("place_types"), place_name=str(a.get("title") or ""), canonical_category=str(a.get("category") or "sights")
+        ))
+        cat_counts[exp] = cat_counts.get(exp, 0) + 1
+
+    top_cats = [k for k, _ in sorted(cat_counts.items(), key=lambda kv: kv[1], reverse=True)[:2]]
+    theme_core = " & ".join(top_cats) if top_cats else "Local Highlights"
+    lead_name = str(attractions[0].get("title") or "").strip()
+    if lead_name and len(lead_name) <= 32:
+        return f"Day {day_number} — {theme_core}: {lead_name} & More"
+    return f"Day {day_number} — {theme_core} in {destination}"
 
 
 @dataclass
@@ -922,6 +1408,8 @@ class PlanningEngine:
                 stage_b_diags: list[dict] = []
                 used_aliases: set[str] = set()
                 used_attraction_names: set[str] = set()
+                used_restaurant_aliases: set[str] = set()
+                used_restaurant_names: set[str] = set()
                 total_staged_tokens = 0
                 staged_fallback_used = False
                 last_model_used = primary_model_name
@@ -947,6 +1435,7 @@ class PlanningEngine:
                         for attempt_idx in range(2):
                             concise_mode = attempt_idx > 0
                             comp_level = "compact" if concise_mode else "normal"
+                            all_excluded = sorted(used_aliases | used_restaurant_aliases)
                             sys_b, usr_b, max_b, schema_b, diag_b = self._remap.build_stage_b_daily_prompt(
                                 planning_context=planning_ctx,
                                 request=request,
@@ -955,7 +1444,7 @@ class PlanningEngine:
                                 day_structure=d_struct,
                                 preferences=preferences,
                                 candidate_aliases=candidate_aliases,
-                                exclude_candidate_ids=sorted(used_aliases) if used_aliases else None,
+                                exclude_candidate_ids=all_excluded or None,
                                 model_name=primary_model_name,
                                 compression_level=comp_level,
                                 concise_retry=concise_mode,
@@ -979,7 +1468,7 @@ class PlanningEngine:
                                         day_structure=_d,
                                         preferences=preferences,
                                         candidate_aliases=candidate_aliases,
-                                        exclude_candidate_ids=sorted(used_aliases) if used_aliases else None,
+                                        exclude_candidate_ids=sorted(used_aliases | used_restaurant_aliases) or None,
                                         model_name=target_budget.model_name,
                                         compression_level="compact" if target_level == "concise_retry" else target_level,
                                         concise_retry=True,
@@ -1018,6 +1507,8 @@ class PlanningEngine:
                                     candidate_aliases=candidate_aliases,
                                     used_aliases=used_aliases,
                                     used_attraction_names=used_attraction_names,
+                                    used_restaurant_aliases=used_restaurant_aliases,
+                                    used_restaurant_names=used_restaurant_names,
                                     day_theme=str(d_struct.get("theme") or ""),
                                 )
                                 if validated_day is not None:
@@ -1508,15 +1999,24 @@ class PlanningEngine:
                         else enriched["matched_place_name"]
                     )
                     activity["category"] = "meal"
+                    activity["display_category"] = "Food & Dining"
                 else:
                     activity["title"] = enriched["matched_place_name"]
-                    canon_cat = enriched.get("canonical_category") or classify_place_category(
+                    canon_cat = classify_place_category(
                         enriched.get("place_types"),
-                        fallback_category=eff_cat,
+                        fallback_category=enriched.get("canonical_category") or eff_cat,
                         is_meal=False,
                         place_name=enriched["matched_place_name"],
                     )
                     activity["category"] = canon_cat
+                    activity["display_category"] = (
+                        enriched.get("display_category")
+                        or classify_experience_category(
+                            enriched.get("place_types"),
+                            place_name=enriched["matched_place_name"],
+                            canonical_category=canon_cat,
+                        )
+                    )
 
                 activity["location"] = enriched.get("address") or enriched["matched_place_name"]
                 activity["place_enrichment"] = enriched
@@ -1551,15 +2051,31 @@ class PlanningEngine:
                 if enriched.get("fallback_reason"):
                     fallback_reasons_seen.append(str(enriched["fallback_reason"]))
 
-                if not activity.get("description") or activity.get("description") == activity.get("slot_intent"):
-                    category_label = (
-                        enriched.get("category") or ""
-                    ).replace("_", " ").title()
-                    activity["description"] = (
-                        activity.get("reason")
-                        or f"{category_label} in {request.destination}.".strip()
-                        or f"Visit {enriched['matched_place_name']} in {request.destination}."
-                    )
+                cur_desc = str(activity.get("description") or "").strip()
+                if (
+                    not cur_desc
+                    or cur_desc == activity.get("slot_intent")
+                    or (not is_meal and is_generic_description(cur_desc))
+                ):
+                    if is_meal:
+                        category_label = (enriched.get("category") or "dining").replace("_", " ").title()
+                        activity["description"] = (
+                            activity.get("reason")
+                            or f"{category_label} venue in {request.destination}."
+                        )
+                    else:
+                        activity["description"] = build_grounded_activity_description(
+                            place_name=enriched["matched_place_name"],
+                            types=enriched.get("place_types") or [],
+                            destination=request.destination,
+                            canonical_category=activity["category"],
+                            display_category=activity.get("display_category"),
+                            rating=enriched.get("rating"),
+                            reviews_count=activity.get("user_ratings_total"),
+                            address=enriched.get("address"),
+                            opening_hours=enriched.get("opening_hours"),
+                            duration_minutes=activity.get("preferred_duration_minutes"),
+                        )
 
                 place_types = enriched.get("place_types") or []
                 if place_types and not is_meal:
@@ -1655,18 +2171,34 @@ class PlanningEngine:
                 ]
                 if len(genuine_attractions) >= 3:
                     continue
+                # Dedicated excursion days (1-2 distant stops >30km) should NOT be backfilled with city attractions
+                has_excursion = any(
+                    bool((a.get("place_enrichment") or {}).get("is_excursion"))
+                    or is_distant_excursion(
+                        (a.get("place_enrichment") or {}).get("lat"),
+                        (a.get("place_enrichment") or {}).get("lon"),
+                        enrich_lat,
+                        enrich_lon,
+                    )[0]
+                    for a in genuine_attractions
+                )
+                if has_excursion:
+                    continue
                 used_times = {str(a.get("time") or "").strip() for a in acts}
                 available_times = [t for t in backfill_windows if t not in used_times]
                 anchor = day_anchors.get(day_idx)
 
                 while len(genuine_attractions) < 3 and available_times:
-                    # Pick closest unused operational attraction from pre_pool (Google + high tier first)
+                    # Pick closest unused operational non-excursion attraction from pre_pool (Google + high tier first)
                     eligible = [
                         cand for cand in pre_pool
                         if cand.get("place_id")
                         and cand.get("place_id") not in used_place_ids
                         and str(cand.get("category") or "").lower() != "meal"
+                        and str(cand.get("category") or "").lower() not in disliked_cats
                         and cand.get("business_status") not in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY")
+                        and not cand.get("is_excursion")
+                        and not is_distant_excursion(cand.get("lat"), cand.get("lon"), enrich_lat, enrich_lon)[0]
                     ]
                     if not eligible:
                         break
@@ -1735,8 +2267,51 @@ class PlanningEngine:
                 request.destination, missing_fields_count,
             )
 
-        # Re-sort activities and validate geographical/temporal feasibility (Stage 6c)
+        # Re-sort activities and enforce excursion separation, cross-day restaurant diversity,
+        # duration-aware opening-hours feasibility, realistic travel times, and synced day themes (Stage 6c)
+        excursion_fixes = _resolve_distant_excursions(
+            days,
+            planning_ctx,
+            used_place_ids,
+            enrich_lat,
+            enrich_lon,
+            request.destination,
+            disliked_cats,
+        )
+        rest_diversity = _enforce_restaurant_diversity(
+            days,
+            planning_ctx,
+            request.destination,
+            food_preference=str(getattr(preferences, "food_preference", "") or ""),
+        )
+        hours_fixes = _enforce_opening_hours_schedule(
+            days,
+            request.start_date,
+            planning_ctx,
+            used_place_ids,
+            request.destination,
+            enrich_lat,
+            enrich_lon,
+            disliked_cats,
+        )
         _validate_and_space_day_schedule(days, request.destination)
+
+        if used_staged_pipeline:
+            for d_idx, day in enumerate(days, 1):
+                day["title"] = _synthesize_day_title(day, d_idx, request.destination, enrich_lat, enrich_lon)
+
+        planning_ctx.add_stage(PipelineStage(
+            stage_name="QUALITY_VALIDATION",
+            component="PlanningEngine/QualityGuard",
+            status="ok",
+            summary=(
+                f"Quality guards: restaurants_swapped={rest_diversity['swapped']} "
+                f"(unique={rest_diversity['unique_restaurants']}), "
+                f"excursion_fixes={excursion_fixes}, opening_hour_fixes={hours_fixes}."
+            ),
+            items=rest_diversity["swapped"] + excursion_fixes + hours_fixes,
+            data_source="internal/quality_guard",
+        ))
 
         # ----------------------------------------------------------------
         # Stage 7: Opening-Hours Validation (SCIF Pass 2 — post-enrichment)

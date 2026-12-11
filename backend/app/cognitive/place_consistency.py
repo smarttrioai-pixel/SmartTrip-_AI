@@ -118,7 +118,7 @@ def classify_place_category(
     place_name: str = "",
 ) -> str:
     """
-    Map Google/Geoapify place types + slot context onto strict canonical categories:
+    Map Google/Geoapify place types + slot/name context onto strict canonical categories:
     meal | sights | culture | nature | shopping | adventure | transport | rest.
     """
     if is_meal or is_food_place(place_types, place_name=place_name):
@@ -126,12 +126,30 @@ def classify_place_category(
 
     types_lower = [t.lower() for t in (place_types or []) if t]
     types_set = set(types_lower)
+    name_low = (place_name or "").lower()
 
-    # Check more specific types first before generic "tourist_attraction"
-    if types_set & {"beach", "viewpoint", "observation_deck", "lighthouse"}:
-        return "sights"
+    # Check specific landmark semantics in name FIRST so memorials/monuments/museums/temples
+    # inside parks or coastal zones (e.g. "Victory at Sea War Memorial") are not misclassified as "nature".
+    if any(tok in name_low for tok in (
+        "war memorial", "memorial", "monument", "cenotaph", "statue",
+        "museum", "gallery", "planetarium", "submarine museum", "aircraft museum",
+        "fort", "palace", "citadel", "ruins", "archaeological", "stupa", "buddhist",
+        "temple", "shrine", "church", "cathedral", "mosque", "masjid", "gurudwara", "monastery",
+    )):
+        return "culture"
+
+    if any(tok in name_low for tok in ("bazaar", "market", "emporium", "handicraft", "shopping mall")):
+        return "shopping"
+
+    # Check more specific types first before generic "tourist_attraction" or "park"
     if types_set & _CULTURE_TYPES:
         return "culture"
+    if types_set & {"beach", "viewpoint", "observation_deck", "lighthouse"}:
+        return "sights"
+    if any(tok in name_low for tok in ("beach", "viewpoint", "scenic point", "lighthouse", "promenade")):
+        return "sights"
+    if any(tok in name_low for tok in ("wildlife", "sanctuary", "national park", "zoo", "caves", "cave", "waterfall", "botanical")):
+        return "nature"
     if types_set & _NATURE_TYPES:
         return "nature"
     if types_set & _ADVENTURE_TYPES:
@@ -153,6 +171,82 @@ def classify_place_category(
     if fb in ("meal", "sights", "culture", "nature", "shopping", "adventure", "transport", "rest"):
         return fb
     return "sights"
+
+
+def classify_experience_category(
+    place_types: list[str] | None,
+    *,
+    place_name: str = "",
+    canonical_category: str = "sights",
+) -> str:
+    """
+    Classify a place into human-friendly traveler experience categories:
+      - Food & Dining
+      - Religious & Spiritual
+      - Museums
+      - Heritage & History
+      - Beaches & Coastal
+      - Viewpoints & Photography
+      - Nature & Wildlife
+      - Adventure
+      - Shopping
+    """
+    canon = (canonical_category or "sights").lower().strip()
+    if canon == "meal" or is_food_place(place_types, place_name=place_name):
+        return "Food & Dining"
+
+    types_set = {t.lower() for t in (place_types or []) if t}
+    name_low = (place_name or "").lower()
+
+    if (
+        types_set & {"hindu_temple", "mosque", "church", "jain_temple", "buddhist_temple", "place_of_worship", "temple", "shrine"}
+        or any(tok in name_low for tok in ("temple", "shrine", "church", "cathedral", "mosque", "masjid", "gurudwara", "monastery"))
+    ):
+        return "Religious & Spiritual"
+
+    if (
+        types_set & {"museum", "art_gallery"}
+        or any(tok in name_low for tok in ("museum", "gallery", "planetarium", "submarine", "aircraft"))
+    ):
+        return "Museums"
+
+    if (
+        types_set & {"historical_landmark", "monument", "fort", "palace", "castle", "ruins", "heritage", "archaeological_site", "memorial", "cultural_center"}
+        or any(tok in name_low for tok in ("memorial", "monument", "fort", "palace", "heritage", "stupa", "buddhist", "ruins", "archaeological"))
+    ):
+        return "Heritage & History"
+
+    if "beach" in types_set or any(tok in name_low for tok in ("beach", "bay", "coastal", "seafront", "marine drive", "harbour")):
+        return "Beaches & Coastal"
+
+    if (
+        types_set & {"viewpoint", "observation_deck", "lighthouse", "scenic_spot"}
+        or any(tok in name_low for tok in ("viewpoint", "point", "nose", "lighthouse", "hilltop", "sunset", "cliff", "peak"))
+    ):
+        return "Viewpoints & Photography"
+
+    if (
+        types_set & _SHOPPING_TYPES
+        or canon == "shopping"
+        or any(tok in name_low for tok in ("bazaar", "market", "mall", "emporium"))
+    ):
+        return "Shopping"
+
+    if (
+        types_set & {"amusement_park", "water_park", "hiking_area", "adventure", "sports_complex", "marina", "campground"}
+        or canon == "adventure"
+        or any(tok in name_low for tok in ("ropeway", "trek", "boating", "kayak", "adventure"))
+    ):
+        return "Adventure"
+
+    if (
+        types_set & (_NATURE_TYPES | {"zoo", "aquarium"})
+        or canon == "nature"
+        or any(tok in name_low for tok in ("park", "garden", "wildlife", "sanctuary", "zoo", "lake", "waterfall", "caves", "cave", "forest", "hills"))
+    ):
+        return "Nature & Wildlife"
+
+    return "Heritage & History" if canon == "culture" else "Viewpoints & Photography"
 
 
 # Type → expected topic keywords mapping
@@ -270,6 +364,71 @@ def _detect_mismatch(
     return False, primary_type
 
 
+_EXPERIENCE_CUE_MAP: dict[str, str] = {
+    "Heritage & History": "Explore historic architecture, commemorative landmarks, and preserved local heritage stories.",
+    "Religious & Spiritual": "Experience traditional spiritual architecture, calm temple/shrine surroundings, and local cultural devotion.",
+    "Beaches & Coastal": "Enjoy scenic coastal views, shoreline walks, and refreshing sea breezes.",
+    "Museums": "Browse curated galleries, preserved artefacts, and informative exhibits showcasing regional heritage.",
+    "Nature & Wildlife": "Take in natural landscapes, shaded trails, and local flora or wildlife habitats.",
+    "Adventure": "Enjoy active outdoor exploration, scenic rides, and memorable experiential highlights.",
+    "Viewpoints & Photography": "Take in panoramic vistas and capture scenic photography around the destination.",
+    "Shopping": "Browse local markets, regional crafts, souvenirs, and lively retail stalls.",
+    "Food & Dining": "Enjoy local dining flavours in a verified restaurant setting.",
+}
+
+
+def is_generic_description(description: str | None) -> bool:
+    """Detect thin boilerplate placeholders that should be upgraded with grounded metadata."""
+    text = (description or "").strip().lower()
+    if not text or len(text) < 28:
+        return True
+    if text.startswith("explore ") and "attraction in " in text and len(text) < 95:
+        return True
+    if text.startswith("visit ") and text.endswith(".") and len(text.split()) <= 10:
+        return True
+    if text.startswith("part of your itinerary"):
+        return True
+    return False
+
+
+def build_grounded_activity_description(
+    *,
+    place_name: str,
+    types: list[str] | None,
+    destination: str,
+    canonical_category: str = "sights",
+    display_category: str | None = None,
+    rating: float | None = None,
+    reviews_count: int | None = None,
+    address: str | None = None,
+    opening_hours: str | None = None,
+    duration_minutes: int | None = None,
+) -> str:
+    """
+    Build a concise, informative, non-fabricated attraction description using ONLY
+    verified metadata and category-level experience guidance. Never invents facts.
+    """
+    exp_cat = display_category or classify_experience_category(
+        types, place_name=place_name, canonical_category=canonical_category
+    )
+    cue = _EXPERIENCE_CUE_MAP.get(exp_cat, _EXPERIENCE_CUE_MAP["Heritage & History"])
+    dur = int(duration_minutes or (90 if canonical_category != "nature" else 105))
+
+    parts = [f"{place_name} is a notable {exp_cat.lower()} stop in {destination}. {cue}"]
+    meta_bits: list[str] = [f"Suggested visit: ~{dur} mins"]
+    if isinstance(rating, (int, float)):
+        r_str = f"Google rating {rating:.1f}/5"
+        if isinstance(reviews_count, int) and reviews_count > 0:
+            r_str += f" ({reviews_count:,} reviews)"
+        meta_bits.append(r_str)
+    if opening_hours:
+        meta_bits.append(f"Hours: {str(opening_hours).splitlines()[0][:60]}")
+    if address:
+        meta_bits.append(f"Area: {address}")
+    parts.append(" | ".join(meta_bits) + ".")
+    return " ".join(parts)
+
+
 def _generate_factual_description(
     place_name: str,
     types: list[str],
@@ -277,29 +436,16 @@ def _generate_factual_description(
     rating: float | None,
     address: str | None,
 ) -> str:
-    """
-    Generate a factual, non-fabricated description from verified place data.
-
-    Uses only confirmed fields — nothing invented.
-    """
-    # Find best type label
-    label = None
-    for t in types:
-        label = _TYPE_LABEL.get(t)
-        if label:
-            break
-    if not label:
-        label = types[0].replace("_", " ").title() if types else "Place"
-
-    parts = [f"Visit {place_name}, a {label} in {destination}."]
-
-    if rating is not None:
-        parts.append(f"Rated {rating:.1f}/5 on Google Maps.")
-
-    if address:
-        parts.append(f"Located at: {address}.")
-
-    return " ".join(parts)
+    """Generate a grounded, non-fabricated description from verified place data."""
+    canon_cat = classify_place_category(types, place_name=place_name)
+    return build_grounded_activity_description(
+        place_name=place_name,
+        types=types,
+        destination=destination,
+        canonical_category=canon_cat,
+        rating=rating,
+        address=address,
+    )
 
 
 class PlaceConsistencyValidator:
