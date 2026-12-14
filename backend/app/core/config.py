@@ -318,6 +318,19 @@ class Settings(BaseSettings):
         description="HTTP timeout in seconds for Google Places API requests",
     )
 
+    GOOGLE_ROUTES_API_KEY: str | None = Field(
+        default=None,
+        description=(
+            "Dedicated server-side Google Routes API key (directions/v2:computeRoutes). "
+            "Kept separate from frontend Maps JS key and server Places key."
+        ),
+    )
+
+    GOOGLE_ROUTES_TIMEOUT_SECONDS: float = Field(
+        default=8.0,
+        description="HTTP timeout in seconds for Google Routes API requests.",
+    )
+
     # ------------------------------------------------------------------
     # Place provider selection
     # ------------------------------------------------------------------

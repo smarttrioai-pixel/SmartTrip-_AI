@@ -19,6 +19,7 @@ provider.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -29,12 +30,52 @@ logger = logging.getLogger(__name__)
 
 OSRM_PROFILE_MAP = {"walking": "foot", "cycling": "bike", "driving": "car"}
 OSRM_BASE_URL = "https://router.project-osrm.org/route/v1"
+GOOGLE_ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes"
+GOOGLE_ROUTE_MODE_MAP = {
+    "driving": "DRIVE",
+    "walking": "WALK",
+    "cycling": "BICYCLE",
+    "transit": "TRANSIT",
+}
+_ROUTE_CACHE_TTL_S = 1800.0
+_ROUTE_CACHE_MAX = 250
+
+
+def _decode_polyline(encoded: str) -> list[list[float]]:
+    """Decode Google Maps encoded polyline into [lon, lat] GeoJSON coordinate pairs."""
+    if not encoded:
+        return []
+    coords: list[list[float]] = []
+    idx = 0
+    lat = 0
+    lon = 0
+    length = len(encoded)
+    while idx < length:
+        for is_lon in (False, True):
+            shift = 0
+            result = 0
+            while idx < length:
+                b = ord(encoded[idx]) - 63
+                idx += 1
+                result |= (b & 0x1F) << shift
+                shift += 5
+                if b < 0x20:
+                    break
+            delta = ~(result >> 1) if (result & 1) else (result >> 1)
+            if is_lon:
+                lon += delta
+            else:
+                lat += delta
+        coords.append([round(lon / 1e5, 6), round(lat / 1e5, 6)])
+    return coords
 
 
 class NavigationService:
     def __init__(self) -> None:
         self.settings = get_settings()
         self._geocode_cache: dict[str, dict[str, Any]] = {}
+        self._route_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._routes_auth_failed = False
 
     async def geocode(self, query: str) -> dict[str, Any] | None:
         """
@@ -77,11 +118,36 @@ class NavigationService:
         mode: str = "driving",
     ) -> dict[str, Any] | None:
         """
-        Real routing via OSRM's public demo server. Returns None on
-        failure - callers must surface "route unavailable," never
-        substitute a fabricated straight-line path.
+        Real road routing via Google Routes API (primary when GOOGLE_ROUTES_API_KEY
+        is configured) with OSRM fallback and bounded TTL cache.
+        Returns None on failure — never fabricates a straight-line path as a route.
         """
-        profile = OSRM_PROFILE_MAP.get(mode.lower(), "car")
+        for v_lat, v_lon in ((origin_lat, origin_lon), (dest_lat, dest_lon)):
+            if not (-90.0 <= float(v_lat) <= 90.0 and -180.0 <= float(v_lon) <= 180.0):
+                return None
+
+        norm_mode = (mode or "driving").lower().strip()
+        cache_key = (
+            f"{round(origin_lat, 4)},{round(origin_lon, 4)}->"
+            f"{round(dest_lat, 4)},{round(dest_lon, 4)}:{norm_mode}"
+        )
+        now = time.monotonic()
+        cached = self._route_cache.get(cache_key)
+        if cached and (now - cached[0]) < _ROUTE_CACHE_TTL_S:
+            return cached[1]
+
+        # 1. Primary: Google Routes API (v2:computeRoutes)
+        routes_key = (getattr(self.settings, "GOOGLE_ROUTES_API_KEY", None) or "").strip()
+        if routes_key and not getattr(self, "_routes_auth_failed", False):
+            google_res = await self._calculate_google_route(
+                origin_lat, origin_lon, dest_lat, dest_lon, norm_mode, routes_key
+            )
+            if google_res is not None:
+                self._cache_route(cache_key, google_res)
+                return google_res
+
+        # 2. Fallback: OSRM public server (supports driving/walking/cycling; transit maps to car estimate if needed)
+        profile = OSRM_PROFILE_MAP.get(norm_mode, "car")
         url = (
             f"{OSRM_BASE_URL}/{profile}/{origin_lon},{origin_lat};{dest_lon},{dest_lat}"
             f"?overview=full&geometries=geojson&steps=true"
@@ -114,16 +180,107 @@ class NavigationService:
                     }
                 )
 
-        return {
+        res = {
             "origin": {"lat": origin_lat, "lon": origin_lon},
             "destination": {"lat": dest_lat, "lon": dest_lon},
-            "mode": mode,
+            "mode": norm_mode,
             "distance_km": round(route["distance"] / 1000, 2),
             "duration_minutes": round(route["duration"] / 60),
             "eta_formatted": f"{round(route['duration'] / 60)} mins",
             "coordinates": route.get("geometry", {}).get("coordinates", []),
             "steps": steps,
+            "route_provider": "osrm",
         }
+        self._cache_route(cache_key, res)
+        return res
+
+    def _cache_route(self, key: str, value: dict[str, Any]) -> None:
+        if not hasattr(self, "_route_cache"):
+            self._route_cache = {}
+        if len(self._route_cache) >= _ROUTE_CACHE_MAX:
+            oldest_key = next(iter(self._route_cache))
+            self._route_cache.pop(oldest_key, None)
+        self._route_cache[key] = (time.monotonic(), value)
+
+    async def _calculate_google_route(
+        self,
+        origin_lat: float,
+        origin_lon: float,
+        dest_lat: float,
+        dest_lon: float,
+        mode: str,
+        api_key: str,
+    ) -> dict[str, Any] | None:
+        travel_mode = GOOGLE_ROUTE_MODE_MAP.get(mode, "DRIVE")
+        body = {
+            "origin": {"location": {"latLng": {"latitude": origin_lat, "longitude": origin_lon}}},
+            "destination": {"location": {"latLng": {"latitude": dest_lat, "longitude": dest_lon}}},
+            "travelMode": travel_mode,
+            "computeAlternativeRoutes": False,
+            "languageCode": "en-US",
+            "units": "METRIC",
+        }
+        if travel_mode == "DRIVE":
+            body["routingPreference"] = "TRAFFIC_AWARE"
+
+        headers = {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": api_key,
+            "X-Goog-FieldMask": (
+                "routes.duration,routes.distanceMeters,"
+                "routes.polyline.encodedPolyline,routes.legs.steps"
+            ),
+        }
+        timeout_s = float(getattr(self.settings, "GOOGLE_ROUTES_TIMEOUT_SECONDS", 8.0))
+        try:
+            async with httpx.AsyncClient(timeout=timeout_s) as client:
+                resp = await client.post(GOOGLE_ROUTES_URL, headers=headers, json=body)
+            if resp.status_code in (401, 403):
+                self._routes_auth_failed = True
+                logger.error("Google Routes API auth failure HTTP %s — falling back to OSRM", resp.status_code)
+                return None
+            if resp.status_code != 200:
+                logger.warning("Google Routes API HTTP %s", resp.status_code)
+                return None
+            data = resp.json()
+            routes = data.get("routes") or []
+            if not routes:
+                return None
+            r0 = routes[0]
+            dist_m = int(r0.get("distanceMeters") or 0)
+            dur_str = str(r0.get("duration") or "0s").rstrip("s")
+            try:
+                dur_s = float(dur_str)
+            except ValueError:
+                dur_s = 0.0
+            encoded = (r0.get("polyline") or {}).get("encodedPolyline") or ""
+            coords = _decode_polyline(encoded)
+            if len(coords) < 2:
+                return None
+
+            steps: list[dict[str, Any]] = []
+            for leg in r0.get("legs") or []:
+                for step in leg.get("steps") or []:
+                    nav = step.get("navigationInstruction") or {}
+                    instr = str(nav.get("instructions") or "Continue")
+                    s_dist = int(step.get("distanceMeters") or 0)
+                    steps.append({"instruction": instr, "distance_km": round(s_dist / 1000.0, 2)})
+
+            dur_mins = max(1, round(dur_s / 60.0)) if dur_s > 0 else 0
+            return {
+                "origin": {"lat": origin_lat, "lon": origin_lon},
+                "destination": {"lat": dest_lat, "lon": dest_lon},
+                "mode": mode,
+                "distance_km": round(dist_m / 1000.0, 2),
+                "duration_minutes": dur_mins,
+                "eta_formatted": f"{dur_mins} mins",
+                "coordinates": coords,
+                "steps": steps,
+                "route_provider": "google_routes",
+            }
+        except Exception as exc:
+            logger.warning("Google Routes API error: %s", exc)
+            return None
 
     @staticmethod
     def _format_instruction(maneuver: dict, road_name: str) -> str:

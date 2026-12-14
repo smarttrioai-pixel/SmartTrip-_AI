@@ -16,8 +16,7 @@ export default function SavedTripsPage() {
     <div className="mx-auto max-w-5xl px-6 py-10">
       <h1 className="font-display text-2xl font-semibold text-ink-900 dark:text-white">Saved Trips</h1>
       <p className="mt-1 text-sm text-ink-400">
-        Trips you've bookmarked from the AI Trip Planner. Map view (Module 13, MapLibre) is a later phase —
-        this is the list view for now.
+        Trips you've bookmarked from the AI Trip Planner.
       </p>
 
       <div className="mt-8 grid gap-8 lg:grid-cols-[300px_1fr]">

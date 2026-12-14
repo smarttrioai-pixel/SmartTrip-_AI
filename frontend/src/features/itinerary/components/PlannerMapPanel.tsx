@@ -1,41 +1,42 @@
 "use client";
 
-import maplibregl from "maplibre-gl";
-import "maplibre-gl/dist/maplibre-gl.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  Car,
+  CheckCircle2,
   Compass,
+  Footprints,
+  Landmark,
+  Loader2,
+  MapPin,
   Maximize2,
   Minus,
   Navigation2,
   Plus,
   Star,
   Utensils,
-  Landmark,
-  CheckCircle2,
-  MapPin,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 
 import type { Activity } from "@/features/itinerary/domain/types";
-import type { PlaceEnrichment } from "@/features/places/domain/types";
+import {
+  buildNumberedPinSvgUrl,
+  extractDayStops,
+  isValidLatLon,
+  type GeoCenter,
+  type MapStop,
+} from "@/features/itinerary/lib/mapHelpers";
 import { navigationApi } from "@/features/navigation/data/navigationApi";
-
-const MAP_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
-
-export interface MapStop {
-  key: string;
-  order: number;
-  title: string;
-  time: string;
-  lat: number;
-  lon: number;
-  isMeal: boolean;
-  category?: string | null;
-  rating?: number | null;
-  verificationBadge?: string | null;
-  address?: string | null;
-}
+import type { PlaceEnrichment } from "@/features/places/domain/types";
+import {
+  loadGoogleMaps,
+  type GoogleMapsInfoWindow,
+  type GoogleMapsMap,
+  type GoogleMapsMarker,
+  type GoogleMapsNamespace,
+  type GoogleMapsPolyline,
+} from "@/shared/lib/googleMapsLoader";
 
 export interface PlannerMapPanelProps {
   destination?: string | null;
@@ -47,12 +48,42 @@ export interface PlannerMapPanelProps {
   onSelectActivity: (key: string) => void;
 }
 
+interface CachedRouteSegment {
+  path: { lat: number; lng: number }[];
+  durationMinutes: number;
+  distanceKm: number;
+  provider?: string;
+}
+
+interface ManagedMarker {
+  marker: GoogleMapsMarker;
+  signature: string;
+}
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function buildInfoWindowHtml(stop: MapStop): string {
+  const badgeColor = stop.isMeal ? "#d97706" : "#0e9558";
+  const badgeLabel = stop.isMeal ? "Dining" : escapeHtml(stop.category || "Attraction");
+  return `
+    <div style="font-family: system-ui, -apple-system, sans-serif; min-width: 185px; max-width: 245px; padding: 2px;">
+      <div style="display:flex; align-items:center; gap:6px; font-size:11px; color:#64748b; font-weight:600;">
+        <span style="display:inline-flex; align-items:center; justify-content:center; width:18px; height:18px; border-radius:9999px; background:${badgeColor}; color:#fff; font-size:10px; font-weight:700;">${stop.order}</span>
+        <span>${escapeHtml(stop.time)}</span>
+      </div>
+      <div style="font-size:13px; font-weight:700; color:#0f172a; margin-top:4px; line-height:1.3;">${escapeHtml(stop.title)}</div>
+      <div style="display:flex; align-items:center; gap:8px; margin-top:4px; font-size:11px; color:#475569;">
+        <span>${badgeLabel}</span>
+        ${stop.rating != null ? `<span style="color:#b45309; font-weight:600;">★ ${stop.rating.toFixed(1)}</span>` : ""}
+      </div>
+    </div>
+  `;
 }
 
 export function PlannerMapPanel({
@@ -66,134 +97,300 @@ export function PlannerMapPanel({
 }: PlannerMapPanelProps) {
   const router = useRouter();
   const containerRef = useRef<HTMLDivElement>(null);
-  const mapRef = useRef<maplibregl.Map | null>(null);
-  const markersRef = useRef<Map<string, maplibregl.Marker>>(new Map());
-  const routeCacheRef = useRef<Map<string, [number, number][]>>(new Map());
 
-  const [routeSegments, setRouteSegments] = useState<[number, number][][]>([]);
-  const [mapReady, setMapReady] = useState(false);
+  const gmapsRef = useRef<GoogleMapsNamespace | null>(null);
+  const mapRef = useRef<GoogleMapsMap | null>(null);
+  const infoWindowRef = useRef<GoogleMapsInfoWindow | null>(null);
+  const markersRef = useRef<Map<string, ManagedMarker>>(new Map());
+  const polylinesRef = useRef<GoogleMapsPolyline[]>([]);
+  const routeCacheRef = useRef<Map<string, CachedRouteSegment>>(new Map());
+  const destGeoCacheRef = useRef<Map<string, GeoCenter>>(new Map());
+  const onSelectRef = useRef(onSelectActivity);
+  onSelectRef.current = onSelectActivity;
 
-  const stops: MapStop[] = useMemo(() => {
-    const out: MapStop[] = [];
-    activities.forEach((act, idx) => {
-      const inline = act.placeEnrichment;
-      const ext =
-        inline?.found && inline.source === "google"
-          ? undefined
-          : enrichedPlaces?.[dayOffset + idx];
-      const lat = ext?.lat ?? inline?.lat ?? null;
-      const lon = ext?.lon ?? inline?.lon ?? null;
-      if (
-        typeof lat !== "number" ||
-        typeof lon !== "number" ||
-        !Number.isFinite(lat) ||
-        !Number.isFinite(lon) ||
-        (Math.abs(lat) < 0.001 && Math.abs(lon) < 0.001)
-      ) {
-        return;
-      }
-      const key = act.id ? `${dayNumber}:${act.id}` : `${dayNumber}:idx-${idx}`;
-      const verBadge =
-        ext?.verification?.verificationBadge ??
-        act.verification?.verificationBadge ??
-        inline?.verification?.verificationBadge ??
-        (act.verified ? "Google Places Verified" : null);
-      out.push({
-        key,
-        order: idx + 1,
-        title: ext?.matchedPlaceName ?? inline?.matchedPlaceName ?? act.title,
-        time:
-          act.arrivalTime && act.departureTime
-            ? `${act.arrivalTime} – ${act.departureTime}`
-            : act.time,
-        lat,
-        lon,
-        isMeal: (act.category || "").toLowerCase() === "meal",
-        category: act.displayCategory ?? act.category,
-        rating: ext?.rating ?? act.rating ?? inline?.rating ?? null,
-        verificationBadge: verBadge,
-        address: ext?.address ?? inline?.address ?? act.location,
+  const [mapLoading, setMapLoading] = useState(true);
+  const [mapError, setMapError] = useState<string | null>(null);
+  const [destCenter, setDestCenter] = useState<GeoCenter | null>(null);
+  const [travelMode, setTravelMode] = useState<"driving" | "walking">("driving");
+  const [routeSegments, setRouteSegments] = useState<CachedRouteSegment[]>([]);
+  const [routeUnavailable, setRouteUnavailable] = useState(false);
+
+  // Phase 7: Resolve exact destination coordinates whenever destination changes so Tokyo
+  // always centers on Tokyo and Vizag centers on Vizag (never hardcoded to India).
+  useEffect(() => {
+    const cleanDest = (destination ?? "").trim();
+    if (!cleanDest) {
+      setDestCenter(null);
+      return;
+    }
+    const cacheKey = cleanDest.toLowerCase();
+    const cached = destGeoCacheRef.current.get(cacheKey);
+    if (cached) {
+      setDestCenter(cached);
+      return;
+    }
+    let cancelled = false;
+    navigationApi
+      .geocode(cleanDest)
+      .then((geo) => {
+        if (cancelled) return;
+        if (geo && isValidLatLon(geo.lat, geo.lon)) {
+          const center = { lat: geo.lat, lon: geo.lon };
+          destGeoCacheRef.current.set(cacheKey, center);
+          setDestCenter(center);
+        } else {
+          setDestCenter(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDestCenter(null);
       });
-    });
-    return out;
-  }, [activities, enrichedPlaces, dayOffset, dayNumber]);
+    return () => {
+      cancelled = true;
+    };
+  }, [destination]);
+
+  const stops: MapStop[] = useMemo(
+    () => extractDayStops(dayNumber, activities, enrichedPlaces, dayOffset, destCenter),
+    [dayNumber, activities, enrichedPlaces, dayOffset, destCenter]
+  );
 
   const selectedStop = useMemo(
     () => stops.find((s) => s.key === selectedActivityKey) ?? null,
     [stops, selectedActivityKey]
   );
 
-  // Initialize MapLibre once
+  // Lazy-load Google Maps JS API ONCE and reuse the map instance across day changes
   useEffect(() => {
-    if (!containerRef.current || mapRef.current) return;
-    const map = new maplibregl.Map({
-      container: containerRef.current,
-      style: MAP_STYLE_URL,
-      center: [78.9629, 20.5937],
-      zoom: 2.2,
-    });
-    mapRef.current = map;
+    let cancelled = false;
+    loadGoogleMaps()
+      .then((gmaps) => {
+        if (cancelled || !containerRef.current || mapRef.current) return;
+        gmapsRef.current = gmaps;
+        const firstStop = stops[0];
+        const initCenter = firstStop
+          ? { lat: firstStop.lat, lng: firstStop.lon }
+          : destCenter
+          ? { lat: destCenter.lat, lng: destCenter.lon }
+          : { lat: 20, lng: 0 };
 
-    const handleLoad = () => setMapReady(true);
-    if (map.isStyleLoaded()) setMapReady(true);
-    else map.once("load", handleLoad);
+        mapRef.current = new gmaps.Map(containerRef.current, {
+          center: initCenter,
+          zoom: firstStop || destCenter ? 12 : 2,
+          mapTypeControl: false,
+          streetViewControl: false,
+          fullscreenControl: false,
+          zoomControl: false, // custom SaaS zoom + fit controls provided cleanly
+          gestureHandling: "greedy",
+        });
+        infoWindowRef.current = new gmaps.InfoWindow({ maxWidth: 260 });
+        setMapLoading(false);
+        setMapError(null);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setMapLoading(false);
+        setMapError(err instanceof Error ? err.message : "Could not load Google Maps.");
+      });
 
     return () => {
-      markersRef.current.forEach((m) => m.remove());
+      cancelled = true;
+    };
+    // Intentionally run once on mount — map instance is reused across days & destinations
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Clean up markers & polylines only on unmount
+  useEffect(() => {
+    return () => {
+      markersRef.current.forEach(({ marker }) => marker.setMap(null));
       markersRef.current.clear();
-      map.remove();
+      polylinesRef.current.forEach((p) => p.setMap(null));
+      polylinesRef.current = [];
+      infoWindowRef.current?.close();
       mapRef.current = null;
-      setMapReady(false);
     };
   }, []);
 
-  // Resize observer keeps MapLibre crisp when panels toggle or window resizes
+  // Re-center immediately when destination changes (before or when 0 markers exist)
   useEffect(() => {
-    const el = containerRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const obs = new ResizeObserver(() => {
-      mapRef.current?.resize();
-    });
-    obs.observe(el);
-    return () => obs.disconnect();
-  }, []);
+    const map = mapRef.current;
+    if (!map || !destCenter || stops.length > 0) return;
+    map.panTo({ lat: destCenter.lat, lng: destCenter.lon });
+    map.setZoom(12);
+  }, [destCenter, stops.length]);
 
-  // Fetch real consecutive route geometry via /navigation/route when available
+  // Fit bounds helper
+  const fitAllStops = () => {
+    const gmaps = gmapsRef.current;
+    const map = mapRef.current;
+    if (!gmaps || !map) return;
+
+    if (stops.length === 0) {
+      if (destCenter) {
+        map.panTo({ lat: destCenter.lat, lng: destCenter.lon });
+        map.setZoom(12);
+      }
+      return;
+    }
+    const first = stops[0];
+    if (stops.length === 1 && first) {
+      map.panTo({ lat: first.lat, lng: first.lon });
+      map.setZoom(14);
+      return;
+    }
+    const bounds = new gmaps.LatLngBounds();
+    stops.forEach((s) => bounds.extend({ lat: s.lat, lng: s.lon }));
+    map.fitBounds(bounds, { top: 68, right: 52, bottom: 88, left: 48 });
+  };
+
+  // Incrementally update markers (reuses existing markers when unchanged)
+  const stopBoundsKey = useMemo(
+    () => stops.map((s) => `${s.key}:${s.lat.toFixed(4)},${s.lon.toFixed(4)}`).join("|"),
+    [stops]
+  );
+
+  useEffect(() => {
+    const gmaps = gmapsRef.current;
+    const map = mapRef.current;
+    if (!gmaps || !map || mapLoading || mapError) return;
+
+    const incomingKeys = new Set(stops.map((s) => s.key));
+
+    // Remove deleted/previous-day markers
+    markersRef.current.forEach((entry, key) => {
+      if (!incomingKeys.has(key)) {
+        entry.marker.setMap(null);
+        markersRef.current.delete(key);
+      }
+    });
+
+    // Add or incrementally update changed markers
+    stops.forEach((stop) => {
+      const isSelected = stop.key === selectedActivityKey;
+      const sig = `${stop.lat.toFixed(5)},${stop.lon.toFixed(5)}:${stop.order}:${stop.isMeal}:${isSelected}:${stop.title}`;
+      const existing = markersRef.current.get(stop.key);
+      const iconSize = isSelected ? 40 : 32;
+      const icon = {
+        url: buildNumberedPinSvgUrl(stop.order, stop.isMeal, isSelected),
+        scaledSize: new gmaps.Size(iconSize, iconSize),
+        anchor: new gmaps.Point(iconSize / 2, iconSize / 2),
+      };
+
+      if (existing) {
+        if (existing.signature !== sig) {
+          existing.marker.setPosition({ lat: stop.lat, lng: stop.lon });
+          existing.marker.setIcon(icon);
+          existing.marker.setZIndex(isSelected ? 100 : 10 + stop.order);
+          existing.marker.setTitle(`${stop.order}. ${stop.title}`);
+          existing.signature = sig;
+        }
+        return;
+      }
+
+      const marker = new gmaps.Marker({
+        position: { lat: stop.lat, lng: stop.lon },
+        map,
+        title: `${stop.order}. ${stop.title}`,
+        icon,
+        zIndex: isSelected ? 100 : 10 + stop.order,
+      });
+
+      marker.addListener("click", () => {
+        onSelectRef.current(stop.key);
+      });
+
+      markersRef.current.set(stop.key, { marker, signature: sig });
+    });
+  }, [stops, selectedActivityKey, mapLoading, mapError]);
+
+  // Refit map bounds whenever the active day's stop set changes
+  useEffect(() => {
+    if (mapLoading || mapError || !mapRef.current) return;
+    fitAllStops();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stopBoundsKey, mapLoading, mapError]);
+
+  // Center map + open InfoWindow when user selects a card or clicks a marker
+  useEffect(() => {
+    const map = mapRef.current;
+    const iw = infoWindowRef.current;
+    if (!map || !iw || mapLoading || mapError) return;
+
+    if (!selectedStop) {
+      iw.close();
+      return;
+    }
+    const managed = markersRef.current.get(selectedStop.key);
+    map.panTo({ lat: selectedStop.lat, lng: selectedStop.lon });
+    if ((map.getZoom() ?? 0) < 13) {
+      map.setZoom(13.5);
+    }
+    if (managed) {
+      iw.setContent(buildInfoWindowHtml(selectedStop));
+      iw.open({ map, anchor: managed.marker });
+    }
+  }, [selectedStop, mapLoading, mapError]);
+
+  // Fetch consecutive road routes via backend Google Routes API (with cache & OSRM fallback)
   useEffect(() => {
     let cancelled = false;
     if (stops.length < 2) {
       setRouteSegments([]);
+      setRouteUnavailable(false);
       return;
     }
 
     const fetchRoutes = async () => {
-      const segs: [number, number][][] = [];
-      // Cap pairs to avoid excessive requests on very dense days
-      const pairs = Math.min(stops.length - 1, 8);
+      const results: (CachedRouteSegment | null)[] = new Array(stops.length - 1).fill(null);
+      let anyFailed = false;
+      const pairs = Math.min(stops.length - 1, 9);
+
       await Promise.all(
         Array.from({ length: pairs }, async (_, i) => {
           const a = stops[i];
           const b = stops[i + 1];
           if (!a || !b) return;
-          const cacheKey = `${a.lat.toFixed(4)},${a.lon.toFixed(4)}->${b.lat.toFixed(4)},${b.lon.toFixed(4)}`;
+          const cacheKey = `${a.lat.toFixed(4)},${a.lon.toFixed(4)}->${b.lat.toFixed(4)},${b.lon.toFixed(4)}:${travelMode}`;
           const cached = routeCacheRef.current.get(cacheKey);
           if (cached) {
-            segs[i] = cached;
+            results[i] = cached;
             return;
           }
           try {
-            const res = await navigationApi.calculateRoute(a.lat, a.lon, b.lat, b.lon, "driving");
+            const res = await navigationApi.calculateRoute(
+              a.lat,
+              a.lon,
+              b.lat,
+              b.lon,
+              travelMode
+            );
             if (res?.coordinates && res.coordinates.length > 1) {
-              routeCacheRef.current.set(cacheKey, res.coordinates);
-              segs[i] = res.coordinates;
+              const seg: CachedRouteSegment = {
+                path: res.coordinates
+                  .filter((pt) => isValidLatLon(pt[1], pt[0]))
+                  .map(([lon, lat]) => ({ lat, lng: lon })),
+                durationMinutes: res.duration_minutes ?? 0,
+                distanceKm: res.distance_km ?? 0,
+                provider: res.route_provider,
+              };
+              if (seg.path.length > 1) {
+                routeCacheRef.current.set(cacheKey, seg);
+                results[i] = seg;
+                return;
+              }
             }
+            anyFailed = true;
           } catch {
-            // Route API optional — markers still render from real coordinates
+            anyFailed = true;
           }
         })
       );
+
       if (!cancelled) {
-        setRouteSegments(segs.filter((s) => Array.isArray(s) && s.length > 1));
+        const valid = results.filter((s): s is CachedRouteSegment => Boolean(s && s.path.length > 1));
+        setRouteSegments(valid);
+        setRouteUnavailable(valid.length === 0 && anyFailed);
       }
     };
 
@@ -201,206 +398,216 @@ export function PlannerMapPanel({
     return () => {
       cancelled = true;
     };
-  }, [stops]);
+  }, [stopBoundsKey, travelMode, stops]);
 
-  // Fit bounds helper
-  const fitAllStops = () => {
-    const map = mapRef.current;
-    if (!map || stops.length === 0) return;
-    const first = stops[0];
-    if (stops.length === 1 && first) {
-      map.flyTo({ center: [first.lon, first.lat], zoom: 13.5, duration: 500 });
-      return;
-    }
-    const bounds = new maplibregl.LngLatBounds();
-    stops.forEach((s) => bounds.extend([s.lon, s.lat]));
-    map.fitBounds(bounds, { padding: 64, maxZoom: 14.5, duration: 550 });
-  };
-
-  // Render numbered markers + highlight selected + route polylines
+  // Render real road polylines cleanly
   useEffect(() => {
+    const gmaps = gmapsRef.current;
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!gmaps || !map || mapLoading || mapError) return;
 
-    markersRef.current.forEach((m) => m.remove());
-    markersRef.current.clear();
+    polylinesRef.current.forEach((p) => p.setMap(null));
+    polylinesRef.current = [];
 
-    // Update route layer
-    if (map.getLayer("planner-route-line")) map.removeLayer("planner-route-line");
-    if (map.getSource("planner-route")) map.removeSource("planner-route");
-
-    if (routeSegments.length > 0) {
-      map.addSource("planner-route", {
-        type: "geojson",
-        data: {
-          type: "FeatureCollection",
-          features: routeSegments.map((coords) => ({
-            type: "Feature",
-            properties: {},
-            geometry: { type: "LineString", coordinates: coords },
-          })),
-        },
+    routeSegments.forEach((seg) => {
+      const poly = new gmaps.Polyline({
+        path: seg.path,
+        geodesic: true,
+        strokeColor: travelMode === "walking" ? "#0284c7" : "#0e9558",
+        strokeOpacity: 0.85,
+        strokeWeight: 4,
+        map,
       });
-      map.addLayer({
-        id: "planner-route-line",
-        type: "line",
-        source: "planner-route",
-        layout: { "line-join": "round", "line-cap": "round" },
-        paint: {
-          "line-color": "#0e9558",
-          "line-width": 3.5,
-          "line-opacity": 0.85,
-        },
-      });
-    }
-
-    if (stops.length === 0) return;
-
-    stops.forEach((stop) => {
-      const isSelected = stop.key === selectedActivityKey;
-      const el = document.createElement("button");
-      el.type = "button";
-      el.setAttribute("aria-label", `Stop ${stop.order}: ${stop.title}`);
-      el.style.display = "flex";
-      el.style.alignItems = "center";
-      el.style.justifyContent = "center";
-      el.style.width = isSelected ? "36px" : "30px";
-      el.style.height = isSelected ? "36px" : "30px";
-      el.style.borderRadius = "9999px";
-      el.style.border = isSelected ? "3px solid #15181c" : "2.5px solid #ffffff";
-      el.style.backgroundColor = stop.isMeal ? "#d97706" : "#0e9558";
-      el.style.color = "#ffffff";
-      el.style.fontWeight = "700";
-      el.style.fontSize = isSelected ? "13px" : "11px";
-      el.style.boxShadow = isSelected
-        ? "0 0 0 6px rgba(18, 183, 106, 0.28), 0 6px 14px rgba(0,0,0,0.3)"
-        : "0 2px 8px rgba(0,0,0,0.25)";
-      el.style.cursor = "pointer";
-      el.style.transition = "transform 150ms ease, box-shadow 150ms ease";
-      el.style.zIndex = isSelected ? "20" : "10";
-      el.textContent = String(stop.order);
-
-      el.addEventListener("click", (e) => {
-        e.stopPropagation();
-        onSelectActivity(stop.key);
-      });
-
-      const popupHtml = `
-        <div style="font-family: sans-serif; min-width: 170px; max-width: 230px;">
-          <div style="font-size: 11px; color: #64748b; font-weight: 600;">#${stop.order} · ${escapeHtml(stop.time)}</div>
-          <div style="font-size: 13px; font-weight: 700; color: #0f172a; margin-top: 2px;">${escapeHtml(stop.title)}</div>
-          ${
-            stop.rating != null
-              ? `<div style="font-size: 11px; color: #b45309; margin-top: 3px;">★ ${stop.rating.toFixed(1)}</div>`
-              : ""
-          }
-        </div>
-      `;
-
-      const marker = new maplibregl.Marker({ element: el })
-        .setLngLat([stop.lon, stop.lat])
-        .setPopup(new maplibregl.Popup({ offset: 18, closeButton: false }).setHTML(popupHtml))
-        .addTo(map);
-
-      markersRef.current.set(stop.key, marker);
+      polylinesRef.current.push(poly);
     });
+  }, [routeSegments, travelMode, mapLoading, mapError]);
 
-    if (selectedStop) {
-      map.flyTo({
-        center: [selectedStop.lon, selectedStop.lat],
-        zoom: Math.max(map.getZoom(), 13.2),
-        duration: 450,
-      });
-    } else {
-      fitAllStops();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mapReady, stops, routeSegments, selectedActivityKey]);
+  const totalRouteMins = useMemo(
+    () => routeSegments.reduce((sum, s) => sum + (s.durationMinutes || 0), 0),
+    [routeSegments]
+  );
+  const totalRouteKm = useMemo(
+    () => routeSegments.reduce((sum, s) => sum + (s.distanceKm || 0), 0),
+    [routeSegments]
+  );
 
   return (
     <section
       aria-label="Interactive Itinerary Map"
-      className="relative h-full w-full bg-ink-100 dark:bg-ink-900 overflow-hidden"
+      className="relative h-full w-full overflow-hidden bg-ink-100 dark:bg-ink-900"
     >
-      {/* Full-bleed MapLibre canvas */}
+      {/* Google Maps canvas */}
       <div ref={containerRef} className="h-full w-full" />
 
-      {/* Top-left day & legend pill */}
-      <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-wrap items-center gap-2">
-        <div className="pointer-events-auto flex items-center gap-2 rounded-xl border border-ink-100 bg-white/95 px-3 py-1.5 text-xs font-medium text-ink-800 shadow-sm backdrop-blur dark:border-ink-700 dark:bg-ink-900/95 dark:text-ink-100">
-          <Compass className="h-3.5 w-3.5 text-brand-600" />
-          <span>
-            {destination ? `${destination} · Day ${dayNumber}` : "Interactive Trip Map"}
-          </span>
+      {/* Loading skeleton */}
+      {mapLoading && (
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-ink-50/90 backdrop-blur-xs dark:bg-ink-900/90">
+          <Loader2 className="h-6 w-6 animate-spin text-brand-600" />
+          <p className="text-xs font-medium text-ink-600 dark:text-ink-300">
+            Loading Google Maps…
+          </p>
+        </div>
+      )}
+
+      {/* Graceful API key / load error fallback */}
+      {mapError && (
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-ink-50 p-6 text-center dark:bg-ink-900">
+          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-amber-100 text-amber-600 dark:bg-amber-900/30 dark:text-amber-400">
+            <AlertTriangle className="h-5 w-5" />
+          </div>
+          <div className="max-w-sm space-y-1">
+            <p className="text-sm font-semibold text-ink-900 dark:text-white">
+              Interactive Map Unavailable
+            </p>
+            <p className="text-xs text-ink-500 dark:text-ink-400">{mapError}</p>
+          </div>
           {stops.length > 0 && (
-            <span className="rounded-md bg-ink-100 px-1.5 py-0.5 text-[10px] font-semibold text-ink-600 dark:bg-ink-800 dark:text-ink-300">
-              {stops.length} pin{stops.length !== 1 ? "s" : ""}
-            </span>
+            <div className="mt-2 max-w-xs rounded-xl border border-ink-100 bg-white p-3 text-left text-xs dark:border-ink-700 dark:bg-ink-800">
+              <p className="font-medium text-ink-700 dark:text-ink-200 mb-1.5">
+                Day {dayNumber} Verified Coordinates ({stops.length}):
+              </p>
+              <ul className="space-y-1 max-h-36 overflow-y-auto text-ink-500 dark:text-ink-400">
+                {stops.map((s) => (
+                  <li key={s.key} className="truncate">
+                    #{s.order} {s.title} ({s.lat.toFixed(4)}, {s.lon.toFixed(4)})
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
         </div>
+      )}
 
-        {stops.length > 0 && (
-          <div className="pointer-events-auto hidden sm:flex items-center gap-2.5 rounded-xl border border-ink-100 bg-white/95 px-2.5 py-1.5 text-[11px] text-ink-600 shadow-sm backdrop-blur dark:border-ink-700 dark:bg-ink-900/95 dark:text-ink-300">
-            <span className="inline-flex items-center gap-1">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#0e9558]" />
-              <Landmark className="h-3 w-3 opacity-70" />
-              Attractions
+      {/* Top-left day, legend & route summary pill */}
+      {!mapError && (
+        <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-wrap items-center gap-2 max-w-[calc(100%-64px)]">
+          <div className="pointer-events-auto flex items-center gap-2 rounded-xl border border-ink-100 bg-white/95 px-3 py-1.5 text-xs font-medium text-ink-800 shadow-sm backdrop-blur dark:border-ink-700 dark:bg-ink-900/95 dark:text-ink-100">
+            <Compass className="h-3.5 w-3.5 text-brand-600 shrink-0" />
+            <span className="truncate">
+              {destination ? `${destination} · Day ${dayNumber}` : "Google Maps Workspace"}
             </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#d97706]" />
-              <Utensils className="h-3 w-3 opacity-70" />
-              Dining
-            </span>
+            {stops.length > 0 && (
+              <span className="rounded-md bg-ink-100 px-1.5 py-0.5 text-[10px] font-semibold text-ink-600 dark:bg-ink-800 dark:text-ink-300">
+                {stops.length} pin{stops.length !== 1 ? "s" : ""}
+              </span>
+            )}
           </div>
-        )}
-      </div>
+
+          {stops.length > 0 && (
+            <div className="pointer-events-auto hidden sm:flex items-center gap-2.5 rounded-xl border border-ink-100 bg-white/95 px-2.5 py-1.5 text-[11px] text-ink-600 shadow-sm backdrop-blur dark:border-ink-700 dark:bg-ink-900/95 dark:text-ink-300">
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2.5 w-2.5 rounded-full bg-[#0e9558]" />
+                <Landmark className="h-3 w-3 opacity-70" />
+                Attractions
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2.5 w-2.5 rounded-full bg-[#d97706]" />
+                <Utensils className="h-3 w-3 opacity-70" />
+                Dining
+              </span>
+            </div>
+          )}
+
+          {stops.length > 1 && (
+            <div className="pointer-events-auto flex items-center gap-1 rounded-xl border border-ink-100 bg-white/95 p-1 text-[11px] shadow-sm backdrop-blur dark:border-ink-700 dark:bg-ink-900/95">
+              <button
+                type="button"
+                onClick={() => setTravelMode("driving")}
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 font-medium transition-colors ${
+                  travelMode === "driving"
+                    ? "bg-brand-600 text-white"
+                    : "text-ink-600 hover:bg-ink-50 dark:text-ink-300"
+                }`}
+                title="Driving routes"
+              >
+                <Car className="h-3 w-3" />
+                Drive
+              </button>
+              <button
+                type="button"
+                onClick={() => setTravelMode("walking")}
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 font-medium transition-colors ${
+                  travelMode === "walking"
+                    ? "bg-sky-600 text-white"
+                    : "text-ink-600 hover:bg-ink-50 dark:text-ink-300"
+                }`}
+                title="Walking routes"
+              >
+                <Footprints className="h-3 w-3" />
+                Walk
+              </button>
+              {totalRouteKm > 0 && (
+                <span className="px-1.5 text-[10px] font-medium text-ink-500">
+                  {totalRouteKm.toFixed(1)} km · ~{totalRouteMins}m
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Top-right Zoom & Fit controls */}
-      <div className="absolute top-3 right-3 z-10 flex flex-col gap-1.5">
-        <button
-          type="button"
-          onClick={() => mapRef.current?.zoomIn({ duration: 250 })}
-          aria-label="Zoom in"
-          title="Zoom in"
-          className="flex h-8 w-8 items-center justify-center rounded-xl border border-ink-100 bg-white/95 text-ink-700 shadow-sm backdrop-blur hover:bg-ink-50 dark:border-ink-700 dark:bg-ink-900/95 dark:text-ink-200"
-        >
-          <Plus className="h-4 w-4" />
-        </button>
-        <button
-          type="button"
-          onClick={() => mapRef.current?.zoomOut({ duration: 250 })}
-          aria-label="Zoom out"
-          title="Zoom out"
-          className="flex h-8 w-8 items-center justify-center rounded-xl border border-ink-100 bg-white/95 text-ink-700 shadow-sm backdrop-blur hover:bg-ink-50 dark:border-ink-700 dark:bg-ink-900/95 dark:text-ink-200"
-        >
-          <Minus className="h-4 w-4" />
-        </button>
-        {stops.length > 0 && (
+      {!mapError && (
+        <div className="absolute top-3 right-3 z-10 flex flex-col gap-1.5">
           <button
             type="button"
-            onClick={fitAllStops}
-            aria-label="Fit all itinerary locations"
-            title="Fit all locations"
+            onClick={() => {
+              const m = mapRef.current;
+              if (m) m.setZoom((m.getZoom() ?? 12) + 1);
+            }}
+            aria-label="Zoom in"
+            title="Zoom in"
             className="flex h-8 w-8 items-center justify-center rounded-xl border border-ink-100 bg-white/95 text-ink-700 shadow-sm backdrop-blur hover:bg-ink-50 dark:border-ink-700 dark:bg-ink-900/95 dark:text-ink-200"
           >
-            <Maximize2 className="h-3.5 w-3.5" />
+            <Plus className="h-4 w-4" />
           </button>
-        )}
-      </div>
+          <button
+            type="button"
+            onClick={() => {
+              const m = mapRef.current;
+              if (m) m.setZoom(Math.max(1, (m.getZoom() ?? 12) - 1));
+            }}
+            aria-label="Zoom out"
+            title="Zoom out"
+            className="flex h-8 w-8 items-center justify-center rounded-xl border border-ink-100 bg-white/95 text-ink-700 shadow-sm backdrop-blur hover:bg-ink-50 dark:border-ink-700 dark:bg-ink-900/95 dark:text-ink-200"
+          >
+            <Minus className="h-4 w-4" />
+          </button>
+          {(stops.length > 0 || destCenter) && (
+            <button
+              type="button"
+              onClick={fitAllStops}
+              aria-label="Fit all itinerary locations"
+              title="Fit all locations"
+              className="flex h-8 w-8 items-center justify-center rounded-xl border border-ink-100 bg-white/95 text-ink-700 shadow-sm backdrop-blur hover:bg-ink-50 dark:border-ink-700 dark:bg-ink-900/95 dark:text-ink-200"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
 
-      {/* Empty map guidance overlay before a trip exists */}
-      {stops.length === 0 && (
+      {/* Honest route fallback or empty map guidance */}
+      {!mapError && stops.length === 0 && (
         <div className="pointer-events-none absolute inset-x-4 bottom-6 flex justify-center">
           <div className="rounded-2xl border border-ink-100 bg-white/90 px-4 py-3 text-center text-xs text-ink-500 shadow-card backdrop-blur dark:border-ink-700 dark:bg-ink-900/90 dark:text-ink-300">
             {destination
-              ? `No verified coordinates available yet for Day ${dayNumber}.`
-              : "Start a trip in AI Chat to see numbered attractions, restaurants, and routes on the map."}
+              ? `Centered on ${destination}. Verified attraction coordinates for Day ${dayNumber} will appear once resolved.`
+              : "Start a trip in AI Chat to see numbered attractions, restaurants, and road routes on Google Maps."}
           </div>
         </div>
       )}
 
-      {/* Selected stop compact popup card */}
-      {selectedStop && (
+      {!mapError && routeUnavailable && stops.length > 1 && !selectedStop && (
+        <div className="pointer-events-none absolute bottom-3 left-3 z-10">
+          <div className="rounded-xl border border-ink-100 bg-white/90 px-3 py-1.5 text-[11px] text-ink-500 shadow-sm backdrop-blur dark:border-ink-700 dark:bg-ink-900/90 dark:text-ink-300">
+            Road route geometry unavailable — displaying verified location pins
+          </div>
+        </div>
+      )}
+
+      {/* Selected stop compact card */}
+      {!mapError && selectedStop && (
         <div className="absolute inset-x-3 bottom-3 z-10 sm:left-auto sm:w-80">
           <div className="rounded-2xl border border-ink-100 bg-white/95 p-3.5 shadow-card backdrop-blur dark:border-ink-700 dark:bg-ink-900/95">
             <div className="flex items-start justify-between gap-2">

@@ -84,7 +84,7 @@ function NavigationPageContent() {
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold font-display text-ink-900 dark:text-white flex items-center gap-2">
-            <Navigation className="h-6 w-6 text-brand-600" /> MapLibre AI Navigation & Routing
+            <Navigation className="h-6 w-6 text-brand-600" /> AI Navigation & Routing
           </h1>
           <p className="text-sm text-ink-500">Real-time route optimization, turn-by-turn ETA, and voice guidance</p>
         </div>

@@ -20,6 +20,7 @@ export interface RouteResult {
   eta_formatted: string;
   coordinates: [number, number][];
   steps: RouteStep[];
+  route_provider?: "google_routes" | "osrm";
 }
 
 export interface PoiItem {

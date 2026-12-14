@@ -37,7 +37,7 @@ async def get_route(
     origin_lon: float = Query(...),
     dest_lat: float = Query(...),
     dest_lon: float = Query(...),
-    mode: str = Query("driving", description="Mode of travel: walking, cycling, driving"),
+    mode: str = Query("driving", description="Mode of travel: walking, cycling, driving, transit"),
     nav_service: NavigationService = Depends(get_navigation_service),
 ) -> dict[str, Any]:
     result = await nav_service.calculate_route(origin_lat, origin_lon, dest_lat, dest_lon, mode=mode)
