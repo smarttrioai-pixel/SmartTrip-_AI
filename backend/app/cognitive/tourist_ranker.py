@@ -62,7 +62,9 @@ _PREFERENCE_TYPE_MAP: dict[str, list[str]] = {
     "adventure": ["amusement_park", "national_park", "park"],
     "architecture": ["historical_landmark", "palace", "fort", "church", "mosque"],
     "shopping": ["shopping_mall"],
-    "relaxed": ["park", "garden", "botanical_garden", "beach"],
+    "relaxed": ["park", "garden", "botanical_garden", "beach", "viewpoint", "observation_deck", "lake", "tourist_attraction"],
+    "budget": ["tourist_attraction", "beach", "park", "viewpoint", "hindu_temple", "museum", "historical_landmark"],
+    "budget-friendly": ["tourist_attraction", "beach", "park", "viewpoint", "hindu_temple", "museum", "historical_landmark"],
     "beach": ["beach"],
     "viewpoint": ["viewpoint", "observation_deck"],
     "photography": ["viewpoint", "observation_deck", "historical_landmark", "tourist_attraction"],
@@ -323,24 +325,30 @@ class TouristRanker:
             dist = _distance_score(effective_dist_m, dist_scale_m)
 
             score = (
-                0.22 * tr.score
-                + 0.24 * tourist_type
-                + 0.22 * rating
+                0.28 * tr.score
+                + 0.23 * tourist_type
+                + 0.18 * rating
                 + 0.14 * pref
                 + 0.12 * intent
-                + 0.06 * dist
+                + 0.05 * dist
             )
             if name_match_score >= 0.65:
                 score += 0.22
 
+            if (c.extra or {}).get("knowledge_discovered") or (
+                wiki_titles_lower
+                and any(wt in c.name.lower() or c.name.lower() in wt for wt in wiki_titles_lower if len(wt) >= 5)
+            ):
+                score += 0.14
+
             if tr.tier == "iconic":
-                score += 0.22
+                score += 0.24
             elif tr.tier == "major":
                 score += 0.12
             elif tr.tier == "local_recreation":
-                score -= 0.28
+                score -= 0.30
             elif tr.tier == "low_value_or_generic" and (tr.is_generic or c.source == "google"):
-                score -= 0.35
+                score -= 0.38
 
             # Google primary authority bonus when non-commercial and rated
             is_comm_flag = not is_shopping_slot and _is_commercial(c.types)

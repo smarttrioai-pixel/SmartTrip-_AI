@@ -88,10 +88,13 @@ _SNACK_BEVERAGE_KIOSK_RE = re.compile(
 )
 
 _WIKI_LANDMARK_SUFFIX_RE = re.compile(
-    r"\b(museum|beach|temple|fort|palace|park|lake|zoo|zoological|"
-    r"sanctuary|waterfall|falls|lighthouse|monument|hills?|caves?|"
-    r"garden|memorial|dam|ghat|viewpoint|stupa|complex|island|reservoir|"
-    r"planetarium|science centre|observatory|church|mosque)\b",
+    r"(?:giri|\b(?:"
+    r"museum|beach|temple|fort|palace|park|lake|zoo|zoological|"
+    r"sanctuary|waterfall|falls|lighthouse|monument|hills?|hilltop|caves?|"
+    r"garden|memorial|dam|ghat|viewpoint|view point|stupa|complex|island|reservoir|"
+    r"planetarium|science centre|observatory|church|mosque|peak|valley|point|nose|"
+    r"promenade|bay|harbor|harbour|ropeway|cave|shrine|fortress|aquarium"
+    r")\b)",
     re.IGNORECASE,
 )
 
@@ -156,17 +159,24 @@ def compute_destination_bounds(
     )
 
 
-async def discover_wikipedia_landmarks(destination: str) -> list[str]:
+async def discover_wikipedia_landmarks(
+    destination: str,
+    *,
+    resolved_city: str | None = None,
+) -> list[str]:
     """
     Authoritative, non-hardcoded destination discovery via Wikipedia MediaWiki API.
-    Returns up to 12 notable landmark article titles linked from the city's page
-    or 'Tourism in <destination>'. Returns [] cleanly on timeout/offline.
+    Returns up to 14 notable landmark article titles linked from the city's page,
+    'Tourism in <city>', or Wikipedia search hits for tourist attractions/landmarks.
+    Resolves city aliases (e.g. 'Vizag' + 'Visakhapatnam') without hardcoding.
+    Returns [] cleanly on timeout/offline.
     These titles are ONLY used to query Google Places / Geoapify for verification.
     """
     dest_clean = (destination or "").strip()
-    if not dest_clean:
+    city_clean = (resolved_city or "").strip().split(",")[0].strip()
+    if not dest_clean and not city_clean:
         return []
-    key = dest_clean.lower()
+    key = f"{dest_clean.lower()}|{city_clean.lower()}"
     now = time.monotonic()
     cached = _WIKI_DISCOVERY_CACHE.get(key)
     if cached and (now - cached[0]) < _WIKI_CACHE_TTL_SECONDS:
@@ -175,18 +185,33 @@ async def discover_wikipedia_landmarks(destination: str) -> list[str]:
     titles: list[str] = []
     seen_low: set[str] = set()
     headers = {"User-Agent": "SmartTripAI/2.0 (contact@smarttrip.ai)"}
-    pages_to_query = [dest_clean, f"Tourism in {dest_clean}"]
+
+    base_names: list[str] = []
+    for cand_name in (city_clean, dest_clean):
+        if cand_name and cand_name.lower() not in {x.lower() for x in base_names}:
+            base_names.append(cand_name)
+
+    pages_to_query: list[str] = []
+    for b in base_names:
+        pages_to_query.extend([f"Tourism in {b}", b])
+
+    skip_terms = (
+        "district", "airport", "railway station", "constituency",
+        "municipality", "university", "college", "hospital",
+        "list of", "election", "mandal", "taluk", "division",
+        "population", "climate", "mayor", "parliament", "history of",
+    )
 
     try:
         async with httpx.AsyncClient(timeout=3.5) as client:
-            for page_title in pages_to_query:
+            for page_title in pages_to_query[:4]:
                 resp = await client.get(
                     "https://en.wikipedia.org/w/api.php",
                     params={
                         "action": "query",
                         "titles": page_title,
                         "prop": "links",
-                        "pllimit": "200",
+                        "pllimit": "250",
                         "plnamespace": "0",
                         "redirects": "1",
                         "format": "json",
@@ -199,24 +224,51 @@ async def discover_wikipedia_landmarks(destination: str) -> list[str]:
                 for page_data in pages.values():
                     for link in page_data.get("links") or []:
                         title = str(link.get("title") or "").strip()
-                        if not title or len(title) < 4 or len(title) > 60:
+                        if not title or len(title) < 4 or len(title) > 65:
                             continue
                         t_low = title.lower()
-                        if t_low == key or t_low in seen_low:
+                        if t_low in {b.lower() for b in base_names} or t_low in seen_low:
                             continue
-                        if any(skip in t_low for skip in (
-                            "district", "airport", "railway station", "constituency",
-                            "municipality", "university", "college", "hospital",
-                            "list of", "election", "mandal", "taluk",
-                        )):
+                        if any(skip in t_low for skip in skip_terms):
                             continue
                         if _WIKI_LANDMARK_SUFFIX_RE.search(title):
                             seen_low.add(t_low)
                             titles.append(title)
-                        if len(titles) >= 12:
+                        if len(titles) >= 10:
                             break
-                if len(titles) >= 12:
+                if len(titles) >= 10:
                     break
+
+            # Secondary MediaWiki search catches flagship attractions without English suffixes
+            # (e.g. hilltops, monuments, citadels) referenced alongside tourist keywords.
+            if len(titles) < 14 and base_names:
+                search_target = base_names[0]
+                s_resp = await client.get(
+                    "https://en.wikipedia.org/w/api.php",
+                    params={
+                        "action": "query",
+                        "list": "search",
+                        "srsearch": f'"{search_target}" (tourist OR landmark OR attraction OR viewpoint OR beach OR temple OR museum)',
+                        "srnamespace": "0",
+                        "srlimit": "12",
+                        "format": "json",
+                    },
+                    headers=headers,
+                )
+                if s_resp.status_code == 200:
+                    for hit in ((s_resp.json().get("query") or {}).get("search") or []):
+                        title = str(hit.get("title") or "").strip()
+                        if not title or len(title) < 4 or len(title) > 65:
+                            continue
+                        t_low = title.lower()
+                        if t_low in {b.lower() for b in base_names} or t_low in seen_low:
+                            continue
+                        if any(skip in t_low for skip in skip_terms):
+                            continue
+                        seen_low.add(t_low)
+                        titles.append(title)
+                        if len(titles) >= 14:
+                            break
     except Exception as exc:
         logger.debug("Wikipedia landmark discovery skipped for %r: %s", destination, exc)
 
@@ -762,11 +814,21 @@ class DestinationCoverageReport:
     attractions_omitted: int = 0
     omission_reasons: list[dict[str, str]] = field(default_factory=list)
     duplicates_removed: int = 0
+    duplicate_details: list[dict[str, str]] = field(default_factory=list)
     google_results: int = 0
     geoapify_results: int = 0
+    google_candidate_names: list[str] = field(default_factory=list)
+    geoapify_candidate_names: list[str] = field(default_factory=list)
+    knowledge_seed_queries: list[str] = field(default_factory=list)
+    knowledge_verified_names: list[str] = field(default_factory=list)
+    verified_candidate_names: list[str] = field(default_factory=list)
+    remap_candidate_names: list[str] = field(default_factory=list)
+    selected_candidate_names: list[str] = field(default_factory=list)
+    stage_trace: list[dict[str, Any]] = field(default_factory=list)
     category_distribution: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        total_raw = self.google_results + self.geoapify_results
         return {
             "destination": self.destination,
             "estimated_major_attractions": self.estimated_major_attractions,
@@ -774,12 +836,29 @@ class DestinationCoverageReport:
             "major_attractions_verified": self.major_attractions_verified,
             "attractions_selected": self.attractions_selected,
             "attractions_rejected": self.attractions_rejected,
-            "rejection_reasons": self.rejection_reasons[:15],
+            "rejected_candidates": self.attractions_rejected,
+            "rejection_reasons": self.rejection_reasons[:30],
             "attractions_omitted": self.attractions_omitted,
-            "omission_reasons": self.omission_reasons[:15],
+            "omission_reasons": self.omission_reasons[:30],
             "duplicates_removed": self.duplicates_removed,
+            "duplicate_details": self.duplicate_details[:20],
+            "total_candidates_discovered": total_raw,
             "google_results": self.google_results,
+            "google_candidates": self.google_results,
+            "google_candidate_names": self.google_candidate_names[:40],
             "geoapify_results": self.geoapify_results,
+            "geoapify_candidates": self.geoapify_results,
+            "geoapify_candidate_names": self.geoapify_candidate_names[:40],
+            "knowledge_discovered_candidates": len(self.knowledge_seed_queries),
+            "knowledge_seed_queries": self.knowledge_seed_queries[:20],
+            "knowledge_verified_names": self.knowledge_verified_names[:20],
+            "verified_candidates": len(self.verified_candidate_names) or self.major_attractions_verified,
+            "verified_candidate_names": self.verified_candidate_names[:40],
+            "candidates_passed_to_remap": len(self.remap_candidate_names),
+            "remap_candidate_names": self.remap_candidate_names[:40],
+            "candidates_selected_in_final_itinerary": len(self.selected_candidate_names),
+            "selected_candidate_names": self.selected_candidate_names[:30],
+            "stage_trace": self.stage_trace,
             "category_distribution": self.category_distribution,
         }
 
@@ -789,16 +868,16 @@ class DestinationCoverageReport:
 # ---------------------------------------------------------------------------
 
 DEFAULT_TOURISM_WEIGHTS: dict[str, float] = {
-    "provider_authority": 0.16,
-    "place_types": 0.16,
-    "review_count_log": 0.22,
-    "rating_quality": 0.12,
-    "editorial_summary": 0.08,
-    "landmark_keyword_signal": 0.12,
+    "provider_authority": 0.14,
+    "place_types": 0.15,
+    "review_count_log": 0.20,
+    "rating_quality": 0.10,
+    "editorial_summary": 0.13,
+    "landmark_keyword_signal": 0.13,
     "photo_availability": 0.05,
     "category_specificity": 0.05,
-    "distance_suitability": 0.04,
-    "local_park_or_generic_penalty": -0.24,
+    "distance_suitability": 0.05,
+    "local_park_or_generic_penalty": -0.26,
 }
 
 _ICONIC_TYPES = frozenset({
@@ -810,13 +889,14 @@ _ICONIC_TYPES = frozenset({
 })
 
 _LANDMARK_KEYWORD_RE = re.compile(
-    r"\b("
-    r"museum|submarine|aircraft|naval|heritage|fort|palace|citadel|"
+    r"(?:giri|\b(?:"
+    r"museum|submarine|aircraft|naval|heritage|fort|citadel|"
     r"temple|cathedral|basilica|sanctuary|national park|zoological|zoo|"
     r"aquarium|botanical|lighthouse|memorial|monument|viewpoint|view point|"
     r"waterfall|falls|caves?|island|beach|planetarium|observatory|"
-    r"dam|reservoir|ghat|palace|stupa|garden|lake|hilltop|hill station"
-    r")\b",
+    r"dam|reservoir|ghat|palace|stupa|garden|lake|hilltop|hill station|"
+    r"hills?|peak|point|nose|valley|ropeway|cable car|promenade|waterfront|war memorial"
+    r")\b)",
     re.IGNORECASE,
 )
 
@@ -878,15 +958,18 @@ class TourismRelevanceEngine:
             rat_sig = max(0.0, min(1.0, (float(cand.rating) - 2.5) / 2.5))
         breakdown["rating_quality"] = round(rat_sig * self.weights["rating_quality"], 4)
 
-        # 5. Editorial summary / Wikipedia landmark alignment
+        # 5. Editorial summary / Wikipedia / Knowledge landmark alignment
         wiki_hit = bool(
             wiki_titles_lower
             and any(wt in n_low or n_low in wt for wt in wiki_titles_lower if len(wt) >= 5)
         )
+        knowledge_hit = bool((cand.extra or {}).get("knowledge_discovered")) or wiki_hit
         has_summary = bool(getattr(cand, "summary", None) or (cand.extra or {}).get("summary"))
-        summary_sig = 1.0 if (has_summary or wiki_hit) else 0.0
+        summary_sig = 1.0 if (has_summary and knowledge_hit) else (0.9 if knowledge_hit else (0.65 if has_summary else 0.0))
         if wiki_hit:
             reasons.append("wikipedia_landmark_match")
+        elif (cand.extra or {}).get("knowledge_discovered"):
+            reasons.append("knowledge_landmark_match")
         breakdown["editorial_summary"] = round(summary_sig * self.weights["editorial_summary"], 4)
 
         # 6. Landmark naming or strong landmark-type signal
@@ -895,9 +978,10 @@ class TourismRelevanceEngine:
                 "historical_landmark", "cultural_landmark", "national_park",
                 "monument", "museum", "zoo", "aquarium", "hindu_temple",
                 "botanical_garden", "observation_deck", "observatory",
+                "tourist_attraction", "beach",
             }
         )
-        lm_sig = 1.0 if (_LANDMARK_KEYWORD_RE.search(name) or has_landmark_type) else 0.0
+        lm_sig = 1.0 if (_LANDMARK_KEYWORD_RE.search(name) or has_landmark_type or knowledge_hit) else 0.0
         breakdown["landmark_keyword_signal"] = round(lm_sig * self.weights["landmark_keyword_signal"], 4)
 
         # 7. Photo availability
@@ -928,15 +1012,16 @@ class TourismRelevanceEngine:
         is_small_park = (
             cand.source == "google"
             and ("park" in t_low or "park" in n_low or "playground" in t_low)
+            and not knowledge_hit
             and not (t_low & (_ICONIC_TYPES - {"botanical_garden"}))
-            and not any(w in n_low for w in ("national", "zoological", "biological", "deer", "heritage", "central", "theme", "water park", "amusement"))
+            and not any(w in n_low for w in ("national", "zoological", "biological", "deer", "heritage", "central", "theme", "water park", "amusement", "hill", "giri"))
             and reviews < 500
         )
         pen_sig = 0.0
         if is_generic:
             pen_sig = 1.0
             reasons.append("generic_poi_label")
-        elif is_local_rec_name and reviews < 800:
+        elif is_local_rec_name and reviews < 800 and not knowledge_hit:
             pen_sig = 0.9
             reasons.append("local_recreation_park")
         elif is_small_park:
@@ -952,17 +1037,18 @@ class TourismRelevanceEngine:
         has_fallback_landmark_signal = bool(
             (t_low & (_ICONIC_TYPES | {"heritage", "cultural", "sights", "park"}))
             or _LANDMARK_KEYWORD_RE.search(name)
+            or knowledge_hit
         )
 
         # Determine tier
         if is_generic:
             tier = "low_value_or_generic"
-        elif (is_local_rec_name and reviews < 800) or (is_small_park and not wiki_hit):
+        elif (is_local_rec_name and reviews < 800 and not knowledge_hit) or (is_small_park and not knowledge_hit):
             tier = "local_recreation"
-        elif cand.source == "google" and (score >= 0.72 or (reviews >= 2000 and (cand.rating or 0) >= 4.1) or (wiki_hit and reviews >= 300)):
+        elif cand.source == "google" and (score >= 0.70 or (reviews >= 2000 and (cand.rating or 0) >= 4.1) or (knowledge_hit and (reviews >= 200 or cand.rating is not None))):
             tier = "iconic"
             reasons.append("iconic_verified_attraction")
-        elif cand.source == "google" and (score >= 0.54 or (reviews >= 400 and (cand.rating or 0) >= 4.0)):
+        elif cand.source == "google" and (score >= 0.52 or (reviews >= 400 and (cand.rating or 0) >= 4.0) or knowledge_hit):
             tier = "major"
             reasons.append("major_verified_attraction")
         elif score >= 0.36 or (cand.source == "geoapify" and has_fallback_landmark_signal):

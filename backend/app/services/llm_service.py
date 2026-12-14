@@ -423,6 +423,73 @@ class LLMService:
         )
         return result
 
+    async def discover_landmark_queries(
+        self,
+        destination: str,
+        *,
+        resolved_city: str | None = None,
+        interests: list[str] | None = None,
+        max_landmarks: int = 12,
+    ) -> list[str]:
+        """
+        Knowledge-aware destination discovery (Phase 3):
+        Use fast LLM destination knowledge solely to suggest real tourist attraction
+        SEARCH QUERIES (viewpoints, landmarks, beaches, museums, temples, nature,
+        local experiences) for downstream verification against Google Places / Geoapify.
+        Never fabricates verified place records or coordinates.
+        """
+        dest_label = (resolved_city or destination or "").strip()
+        if not dest_label:
+            return []
+        if destination and resolved_city and destination.lower() not in resolved_city.lower():
+            dest_label = f"{destination} ({resolved_city})"
+
+        interest_str = ", ".join((interests or [])[:5]) or "major landmarks, viewpoints, beaches, museums, heritage, nature, local experiences"
+        sys_p = (
+            "List notable real-world tourist attractions and landmarks for the destination as a JSON object "
+            '{"landmarks": ["Name 1", "Name 2", ...]}. '
+            f"Include iconic viewpoints, beaches, museums, historical sites, religious sites, nature/wildlife, and local culture ({max_landmarks} max). "
+            "Names only — no descriptions, no coordinates, no hotels/restaurants."
+        )
+        usr_p = f"Destination: {dest_label}\nFocus: {interest_str}\nReturn JSON."
+        try:
+            raw = await asyncio.wait_for(
+                self._chat_provider.generate_text(
+                    sys_p,
+                    usr_p,
+                    temperature=0.2,
+                    max_tokens=260,
+                ),
+                timeout=4.0,
+            )
+            txt = (raw or "").strip()
+            # Extract JSON object or array safely
+            m = re.search(r"\{.*\}", txt, re.DOTALL)
+            names: list[str] = []
+            if m:
+                parsed = json.loads(m.group(0))
+                if isinstance(parsed, dict) and isinstance(parsed.get("landmarks"), list):
+                    names = [str(x).strip() for x in parsed["landmarks"] if str(x).strip()]
+            elif txt.startswith("["):
+                parsed_arr = json.loads(txt)
+                if isinstance(parsed_arr, list):
+                    names = [str(x).strip() for x in parsed_arr if str(x).strip()]
+            cleaned: list[str] = []
+            seen: set[str] = set()
+            for item in names:
+                item_clean = re.sub(r"^\d+[\).\s-]+", "", item).strip()
+                low = item_clean.lower()
+                if not item_clean or len(item_clean) < 3 or len(item_clean) > 70 or low in seen:
+                    continue
+                seen.add(low)
+                cleaned.append(item_clean)
+                if len(cleaned) >= max_landmarks:
+                    break
+            return cleaned
+        except Exception as exc:
+            logger.debug("Knowledge landmark query discovery skipped for %r: %s", destination, exc)
+            return []
+
     async def summarize(
         self,
         text: str,

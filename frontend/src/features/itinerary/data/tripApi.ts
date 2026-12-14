@@ -263,6 +263,12 @@ export const tripApi = {
       travel_style: payload.travelStyle,
       interests: payload.interests,
       transport: payload.transport,
+      ...(payload.numTravelers ? { num_travelers: payload.numTravelers } : {}),
+      ...(payload.accommodationPreference
+        ? { accommodation_preference: payload.accommodationPreference }
+        : {}),
+      ...(payload.startingLocation ? { starting_location: payload.startingLocation } : {}),
+      ...(payload.foodPreference ? { food_preference: payload.foodPreference } : {}),
     });
     return toTrip(data);
   },

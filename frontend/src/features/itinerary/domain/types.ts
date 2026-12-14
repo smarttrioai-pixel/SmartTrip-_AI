@@ -153,6 +153,10 @@ export interface GenerateItineraryPayload {
   travelStyle: string;
   interests: string[];
   transport: string;
+  numTravelers?: number;
+  accommodationPreference?: string;
+  startingLocation?: string;
+  foodPreference?: string;
 }
 
 export interface ModifyItineraryRequest {

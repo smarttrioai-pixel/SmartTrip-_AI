@@ -126,11 +126,12 @@ RESTAURANT_INCLUDED_TYPES: list[str] = [
     "bar",
 ]
 
-# Field mask for search results (includes photo references for secure proxy URLs)
+# Field mask for search results (includes photo references, primaryType, and editorialSummary)
 _SEARCH_FIELD_MASK = (
     "places.id,places.displayName,places.formattedAddress,"
     "places.location,places.rating,places.userRatingCount,"
-    "places.types,places.regularOpeningHours,places.currentOpeningHours,"
+    "places.types,places.primaryType,places.editorialSummary,"
+    "places.regularOpeningHours,places.currentOpeningHours,"
     "places.businessStatus,places.priceLevel,places.nationalPhoneNumber,"
     "places.googleMapsUri,places.websiteUri,places.photos,places.utcOffsetMinutes"
 )
@@ -138,7 +139,7 @@ _SEARCH_FIELD_MASK = (
 # Field mask for place details
 _DETAILS_FIELD_MASK = (
     "id,displayName,formattedAddress,location,rating,userRatingCount,"
-    "types,regularOpeningHours,currentOpeningHours,businessStatus,"
+    "types,primaryType,editorialSummary,regularOpeningHours,currentOpeningHours,businessStatus,"
     "priceLevel,websiteUri,googleMapsUri,nationalPhoneNumber,photos,utcOffsetMinutes"
 )
 
@@ -460,6 +461,9 @@ def _normalize_candidate(place: dict[str, Any], *, source_lat: float, source_lon
 
     photo_ref, photo_attrs = _parse_photos(place)
     hours_meta = _parse_opening_hours_metadata(place)
+    primary_type = str(place.get("primaryType") or "").strip() or None
+    merged_types = list(dict.fromkeys(([primary_type] if primary_type else []) + list(types)))
+    summary_txt = ((place.get("editorialSummary") or {}).get("text") or "").strip() or None
     return PlaceCandidate(
         place_id=place_id,
         name=name,
@@ -469,7 +473,7 @@ def _normalize_candidate(place: dict[str, Any], *, source_lat: float, source_lon
         rating=rating,
         user_ratings_total=user_count,
         price_level=price_level,
-        types=types,
+        types=merged_types,
         opening_hours=hours_meta.get("opening_hours"),
         business_status=_parse_business_status(place),
         distance_m=distance_m,
@@ -480,11 +484,14 @@ def _normalize_candidate(place: dict[str, Any], *, source_lat: float, source_lon
         price_range=_PRICE_RANGE_LABELS.get(price_level) if price_level is not None else None,
         photo_reference=photo_ref,
         photo_attributions=photo_attrs,
+        summary=summary_txt,
         extra={
             "opening_hours_source": hours_meta.get("opening_hours_source"),
             "opening_periods": hours_meta.get("opening_periods") or [],
             "special_days": hours_meta.get("special_days") or [],
             "utc_offset_minutes": hours_meta.get("utc_offset_minutes"),
+            "primary_type": primary_type,
+            "summary": summary_txt,
         },
     )
 
@@ -786,79 +793,109 @@ class GooglePlacesProvider(PlaceProvider):
         ]
 
         eff_radius = max(radius_m, 25000)
-        wide_radius = min(35000, max(radius_m, 30000))
+        wide_radius = min(40000, max(radius_m, 35000))
 
-        tasks = [
-            self.search_attractions(
+        # Run complementary nearby + targeted searchText queries across all tourism categories
+        # (unlike search_attractions() which skips text search when nearby returns anything).
+        query_specs: list[tuple[str, Any, bool]] = [
+            ("nearby:landmarks_culture", self.search_attractions(
                 lat=lat, lon=lon,
                 query=f"tourist attractions landmarks museums in {destination}",
                 radius_m=eff_radius, limit=20,
                 included_types=landmarks_culture_types,
-            ),
-            self.search_attractions(
+            ), False),
+            ("nearby:religious_heritage", self.search_attractions(
                 lat=lat, lon=lon,
                 query=f"temples cultural heritage sites in {destination}",
                 radius_m=wide_radius, limit=15,
                 included_types=heritage_temple_types,
-            ),
-            self.search_attractions(
+            ), False),
+            ("nearby:nature_wildlife", self.search_attractions(
                 lat=lat, lon=lon,
                 query=f"parks gardens nature wildlife adventure in {destination}",
                 radius_m=wide_radius, limit=15,
                 included_types=nature_park_types,
-            ),
-            self.search_attractions(
+            ), False),
+            ("nearby:coastal_viewpoints", self.search_attractions(
                 lat=lat, lon=lon,
                 query=f"beaches viewpoints scenic spots in {destination}",
                 radius_m=wide_radius, limit=15,
                 included_types=coastal_viewpoint_types,
-            ),
-            self.search_attractions(
+            ), False),
+            ("nearby:markets_culture", self.search_attractions(
                 lat=lat, lon=lon,
                 query=f"local markets shopping areas in {destination}",
                 radius_m=min(eff_radius, 20000), limit=10,
                 included_types=shopping_market_types,
-            ),
-            self.search_attractions_by_text(
+            ), False),
+            ("text:major_landmarks", self.search_attractions_by_text(
                 lat=lat, lon=lon,
-                query=f"famous tourist attractions historical monuments forts beaches in {destination}",
+                query=f"famous tourist attractions major landmarks monuments forts museums in {destination}",
                 radius_m=wide_radius, limit=20,
-            ),
-            self.search_attractions_by_text(
+            ), False),
+            ("text:beaches_viewpoints_hills", self.search_attractions_by_text(
                 lat=lat, lon=lon,
-                query=f"museums viewpoints parks religious temples cultural attractions in {destination}",
+                query=f"best viewpoints hills hilltop parks ropeway beaches scenic spots in {destination}",
                 radius_m=wide_radius, limit=20,
-            ),
+            ), False),
+            ("text:temples_cultural_heritage", self.search_attractions_by_text(
+                lat=lat, lon=lon,
+                query=f"famous temples heritage complexes historical cultural attractions in {destination}",
+                radius_m=wide_radius, limit=20,
+            ), False),
+            ("text:nature_adventure_experiences", self.search_attractions_by_text(
+                lat=lat, lon=lon,
+                query=f"wildlife zoo waterfalls caves trekking local experiences in {destination}",
+                radius_m=wide_radius, limit=20,
+            ), False),
         ]
         if interests:
-            tasks.append(
+            query_specs.append((
+                "text:user_interests",
                 self.search_attractions_by_text(
                     lat=lat, lon=lon,
-                    query=f"{', '.join(interests[:3])} attractions local experiences in {destination}",
-                    radius_m=eff_radius, limit=15,
-                )
-            )
-        for seed in (seed_queries or [])[:6]:
-            tasks.append(
+                    query=f"{', '.join(interests[:3])} top attractions experiences in {destination}",
+                    radius_m=wide_radius, limit=15,
+                ),
+                False,
+            ))
+        for seed in (seed_queries or [])[:10]:
+            seed_clean = str(seed).strip()
+            if not seed_clean:
+                continue
+            q_txt = seed_clean if destination.lower() in seed_clean.lower() else f"{seed_clean} {destination}"
+            query_specs.append((
+                f"seed:{seed_clean}",
                 self.search_attractions_by_text(
                     lat=lat, lon=lon,
-                    query=f"{seed} {destination}",
+                    query=q_txt,
                     radius_m=wide_radius, limit=5,
-                )
-            )
+                ),
+                True,
+            ))
 
-        batches = await asyncio.gather(*tasks, return_exceptions=True)
+        batches = await asyncio.gather(*(spec[1] for spec in query_specs), return_exceptions=True)
         merged: list[PlaceCandidate] = []
-        seen_ids: set[str] = set()
-        for batch in batches:
+        by_key: dict[str, int] = {}
+        for (label, _, is_knowledge_seed), batch in zip(query_specs, batches):
             if isinstance(batch, Exception) or not isinstance(batch, list):
                 continue
-            for c in batch:
+            for idx_hit, c in enumerate(batch):
+                # For explicit knowledge-seed queries, top hit(s) receive knowledge provenance tag
+                if is_knowledge_seed and idx_hit == 0:
+                    c.extra = {**(c.extra or {}), "knowledge_discovered": True, "knowledge_seed_query": label}
                 key = c.place_id or f"{c.name.lower().strip()}:{round(c.lat, 3)}:{round(c.lon, 3)}"
-                if key in seen_ids:
-                    continue
-                seen_ids.add(key)
-                merged.append(c)
+                if key not in by_key:
+                    by_key[key] = len(merged)
+                    merged.append(c)
+                elif is_knowledge_seed and idx_hit == 0:
+                    # Annotate existing candidate as corroborated by knowledge discovery
+                    existing = merged[by_key[key]]
+                    existing.extra = {
+                        **(existing.extra or {}),
+                        "knowledge_discovered": True,
+                        "knowledge_seed_query": label,
+                    }
         return merged
 
     async def _nearby_search(

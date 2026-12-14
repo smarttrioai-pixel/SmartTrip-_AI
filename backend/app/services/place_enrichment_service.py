@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from typing import Any
 from urllib.parse import quote
 
@@ -89,20 +90,46 @@ def _deduplicate_candidates(candidates: list[PlaceCandidate]) -> list[PlaceCandi
 
 def _diversify_attractions(ranked: list[PlaceCandidate], limit: int) -> list[PlaceCandidate]:
     """
-    Select up to `limit` top-ranked attractions while maintaining category
-    diversity (landmarks, culture/temples/museums, nature/parks, sights/beaches,
-    shopping/markets, adventure) rather than letting one category dominate.
+    Select up to `limit` top-ranked attractions while preserving iconic/major
+    flagship landmarks FIRST and maintaining multi-category diversity across
+    sights, culture/temples/museums, nature/parks, adventure, and shopping.
     """
     if len(ranked) <= limit:
         return ranked
-    buckets: dict[str, list[PlaceCandidate]] = {}
-    for c in ranked:
-        cat = classify_place_category(c.types, place_name=c.name)
-        buckets.setdefault(cat, []).append(c)
 
     selected: list[PlaceCandidate] = []
     seen_ids: set[str] = set()
-    # Round-robin across categories first, ordered by each bucket's best score
+    cat_counts: dict[str, int] = {}
+    max_per_cat = max(4, math.ceil(limit * 0.45))
+
+    # Tier-preserving pass: guarantee iconic & knowledge-corroborated flagship landmarks aren't
+    # crowded out by low-tier round-robin categories (e.g. minor shopping malls).
+    iconic_cap = max(3, int(limit * 0.65))
+    for c in ranked:
+        if len(selected) >= iconic_cap:
+            break
+        tier = str((c.extra or {}).get("tourism_tier") or "secondary")
+        if tier != "iconic" and not (c.extra or {}).get("knowledge_discovered"):
+            continue
+        cat = classify_place_category(c.types, place_name=c.name)
+        if cat_counts.get(cat, 0) >= max_per_cat:
+            continue
+        cid = c.place_id or c.name.lower()
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        cat_counts[cat] = cat_counts.get(cat, 0) + 1
+        selected.append(c)
+
+    # Round-robin across remaining buckets for category breadth
+    buckets: dict[str, list[PlaceCandidate]] = {}
+    for c in ranked:
+        cid = c.place_id or c.name.lower()
+        if cid in seen_ids:
+            continue
+        cat = classify_place_category(c.types, place_name=c.name)
+        buckets.setdefault(cat, []).append(c)
+
     bucket_keys = sorted(
         buckets.keys(),
         key=lambda k: buckets[k][0].tourist_relevance,
@@ -612,6 +639,8 @@ class PlaceEnrichmentService:
         food_preference: str | None = None,
         num_days: int = 1,
         boundingbox: list[Any] | tuple[Any, ...] | None = None,
+        resolved_city: str | None = None,
+        knowledge_seeds: list[str] | None = None,
     ) -> dict[str, Any]:
         """
         Destination Intelligence + Multi-Category Retrieval + Strict Verification
@@ -665,15 +694,26 @@ class PlaceEnrichmentService:
         google_raw_attractions: list[PlaceCandidate] = []
         geoapify_raw_attractions: list[PlaceCandidate] = []
         wiki_seeds: list[str] = []
+        ext_knowledge_seeds: list[str] = [
+            str(s).strip() for s in (knowledge_seeds or []) if str(s).strip()
+        ]
         fallback_reason = ""
 
         # Authoritative Wikipedia discovery ONLY when real GooglePlacesProvider is active
         # (non-blocking 3.5s cacheable call; skips on mock providers in unit tests)
         if isinstance(self._google, GooglePlacesProvider) and self._google_enabled:
             try:
-                wiki_seeds = await discover_wikipedia_landmarks(destination)
+                wiki_seeds = await discover_wikipedia_landmarks(destination, resolved_city=resolved_city)
             except Exception:
                 wiki_seeds = []
+
+        combined_seeds = list(dict.fromkeys([*ext_knowledge_seeds, *wiki_seeds]))
+        coverage.knowledge_seed_queries = list(combined_seeds[:20])
+        search_target_dest = (
+            resolved_city.split(",")[0].strip()
+            if (resolved_city and resolved_city.strip() and destination.lower() not in resolved_city.lower())
+            else destination
+        )
 
         async def _pre_attractions() -> list[PlaceCandidate]:
             nonlocal google_raw_attractions, geoapify_raw_attractions, fallback_reason
@@ -683,12 +723,12 @@ class PlaceEnrichmentService:
                     raw = await multi_fn(
                         lat=dest_lat,
                         lon=dest_lon,
-                        destination=destination,
+                        destination=search_target_dest,
                         interests=interests or [],
                         radius_m=bounds.radius_m,
-                        seed_queries=wiki_seeds,
+                        seed_queries=combined_seeds,
                     )
-                    queries.append(f"multi_category_attractions:{destination}")
+                    queries.append(f"multi_category_attractions:{search_target_dest}")
                     google_raw_attractions = list(raw or [])
                 else:
                     # Compatible with mocked test providers implementing search_attractions
@@ -699,9 +739,37 @@ class PlaceEnrichmentService:
                         radius_m=bounds.radius_m,
                         limit=25,
                     )
-                    google_raw_attractions = list(raw or [])
+                    base_raw = list(raw or [])
+                    text_fn = getattr(self._google, "search_attractions_by_text", None)
+                    if ext_knowledge_seeds and callable(text_fn):
+                        seed_batches = await asyncio.gather(
+                            *(
+                                text_fn(
+                                    lat=dest_lat,
+                                    lon=dest_lon,
+                                    query=f"{seed} {search_target_dest}",
+                                    radius_m=bounds.radius_m,
+                                    limit=5,
+                                )
+                                for seed in ext_knowledge_seeds[:8]
+                            ),
+                            return_exceptions=True,
+                        )
+                        seen_k = {c.place_id or c.name.lower().strip() for c in base_raw if c and c.name}
+                        for seed_lbl, s_res in zip(ext_knowledge_seeds[:8], seed_batches):
+                            if isinstance(s_res, Exception) or not isinstance(s_res, list):
+                                continue
+                            for idx_hit, c in enumerate(s_res):
+                                if idx_hit == 0:
+                                    c.extra = {**(c.extra or {}), "knowledge_discovered": True, "knowledge_seed_query": seed_lbl}
+                                k = c.place_id or c.name.lower().strip()
+                                if k not in seen_k:
+                                    seen_k.add(k)
+                                    base_raw.append(c)
+                    google_raw_attractions = base_raw
 
             coverage.google_results = len(google_raw_attractions)
+            coverage.google_candidate_names = [c.name for c in google_raw_attractions if c and c.name]
 
             google_valid: list[PlaceCandidate] = []
             for c in google_raw_attractions:
@@ -711,7 +779,7 @@ class PlaceEnrichmentService:
                 )
                 if not is_ver or not valid_slot or is_food_place(c.types, place_name=c.name):
                     coverage.attractions_rejected += 1
-                    coverage.rejection_reasons.append({"name": c.name, "reason": warn or "invalid_or_food"})
+                    coverage.rejection_reasons.append({"name": c.name, "reason": warn or "invalid_or_food", "stage": "verify_noise_filter", "source": c.source})
                     continue
                 google_valid.append(c)
 
@@ -773,18 +841,40 @@ class PlaceEnrichmentService:
                         )
                         if not is_ver or not valid_slot or is_food_place(cand.types, place_name=cand.name):
                             coverage.attractions_rejected += 1
-                            coverage.rejection_reasons.append({"name": cand.name, "reason": warn or "geoapify_noise_or_food"})
+                            coverage.rejection_reasons.append({"name": cand.name, "reason": warn or "geoapify_noise_or_food", "stage": "verify_noise_filter", "source": "geoapify"})
                             continue
                         merged.append(cand)
 
             coverage.geoapify_results = len(geoapify_raw_attractions)
+            coverage.geoapify_candidate_names = [c.name for c in geoapify_raw_attractions if c and c.name]
+            coverage.stage_trace.append({
+                "stage": "discovery_raw",
+                "received": len(google_raw_attractions) + len(geoapify_raw_attractions),
+                "google": len(google_raw_attractions),
+                "geoapify": len(geoapify_raw_attractions),
+                "knowledge_seeds": len(combined_seeds),
+            })
+            coverage.stage_trace.append({
+                "stage": "verify_noise_filter",
+                "received": len(google_raw_attractions) + len(geoapify_raw_attractions),
+                "removed": coverage.attractions_rejected,
+                "remaining": len(merged),
+            })
+
             deduped, dup_list = deduplicate_candidates_smart(merged)
             coverage.duplicates_removed = len(dup_list)
+            coverage.duplicate_details = list(dup_list[:20])
+            coverage.stage_trace.append({
+                "stage": "deduplication",
+                "received": len(merged),
+                "removed": len(dup_list),
+                "remaining": len(deduped),
+            })
             coverage.major_attractions_discovered = len(
-                set(wiki_seeds) | {c.name for c in (google_raw_attractions + geoapify_raw_attractions)}
+                set(combined_seeds) | {c.name for c in (google_raw_attractions + geoapify_raw_attractions)}
             )
             coverage.estimated_major_attractions = max(
-                len(wiki_seeds),
+                len(combined_seeds),
                 min(30, max(12, coverage.major_attractions_discovered)),
             )
             return deduped
@@ -809,10 +899,11 @@ class PlaceEnrichmentService:
             "local_recreation": 0,
             "low_value_or_generic": 0,
         }
-        wiki_titles_lower = {w.lower().strip() for w in wiki_seeds if w}
+        wiki_titles_lower = {w.lower().strip() for w in combined_seeds if w}
         raw_merged_count = len(attractions)
 
         if attractions:
+            pre_rank_count = len(attractions)
             attractions = self._ranker.score_candidates(
                 attractions,
                 slot_intent=attraction_query,
@@ -837,12 +928,35 @@ class PlaceEnrichmentService:
                     coverage.rejection_reasons.append({
                         "name": c.name,
                         "reason": "low_value_or_generic" if t_tier == "low_value_or_generic" else "below_relevance_threshold",
+                        "stage": "tourism_relevance_filter",
+                        "source": c.source,
                     })
 
-            coverage.major_attractions_verified = sum(
-                1 for c in passing_attractions if c.source == "google"
-            )
+            coverage.verified_candidate_names = [
+                c.name for c in passing_attractions if c.source == "google"
+            ]
+            coverage.major_attractions_verified = len(coverage.verified_candidate_names)
+            coverage.knowledge_verified_names = [
+                c.name for c in passing_attractions
+                if (c.extra or {}).get("knowledge_discovered")
+                or any(wt in c.name.lower() or c.name.lower() in wt for wt in wiki_titles_lower if len(wt) >= 5)
+            ]
+            coverage.stage_trace.append({
+                "stage": "tourism_relevance_ranking",
+                "received": pre_rank_count,
+                "removed": pre_rank_count - len(passing_attractions),
+                "remaining": len(passing_attractions),
+            })
+
             attractions = _diversify_attractions(passing_attractions, attr_limit)
+            coverage.remap_candidate_names = [c.name for c in attractions]
+            coverage.stage_trace.append({
+                "stage": "passed_to_remap",
+                "received": len(passing_attractions),
+                "removed": max(0, len(passing_attractions) - len(attractions)),
+                "remaining": len(attractions),
+                "names": list(coverage.remap_candidate_names[:20]),
+            })
 
             # Compute category distribution of verified attractions
             for a in attractions:

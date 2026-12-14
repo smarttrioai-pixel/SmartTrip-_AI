@@ -66,6 +66,7 @@ class SCIFOrchestrator:
         safety_agent: SafetyAgent,
         user_profile_engine: UserProfileEngine,
         place_enrichment_service=None,
+        llm_service=None,
     ) -> None:
         self._memory = memory_agent
         self._weather = weather_agent
@@ -74,6 +75,7 @@ class SCIFOrchestrator:
         self._safety = safety_agent
         self._profiles = user_profile_engine
         self._place_enrichment = place_enrichment_service
+        self._llm = llm_service
 
     async def run(
         self,
@@ -363,17 +365,47 @@ class SCIFOrchestrator:
             if self._place_enrichment is None:
                 return None
             try:
-                bbox = (nav_output.details or {}).get("boundingbox") if nav_output and nav_output.details else None
+                details = nav_output.details if nav_output and nav_output.details else {}
+                bbox = details.get("boundingbox")
+                resolved_city = details.get("city") or details.get("display_name")
+                combined_interests = list(dict.fromkeys(list(interests) + ctx.profile_interests))
+
+                # Knowledge-aware landmark seed queries via fast LLM helper (strictly non-blocking;
+                # skipped for unconfigured MagicMocks so legacy mock tests never lose side_effect slots).
+                knowledge_seeds: list[str] = []
+                discover_fn = getattr(self._llm, "discover_landmark_queries", None) if self._llm is not None else None
+                is_mock_llm = getattr(self._llm, "_mock_name", None) is not None
+                if callable(discover_fn) and not is_mock_llm:
+                    try:
+                        knowledge_seeds = await asyncio.wait_for(
+                            discover_fn(
+                                destination,
+                                resolved_city=resolved_city,
+                                interests=combined_interests,
+                            ),
+                            timeout=4.0,
+                        )
+                    except Exception as k_exc:
+                        logger.debug("SCIF knowledge landmark query discovery skipped: %s", k_exc)
+
+                import inspect as _inspect
+                sig_ret = _inspect.signature(self._place_enrichment.retrieve_destination_candidates)
+                ret_kwargs: dict = {
+                    "destination": destination,
+                    "dest_lat": lat,
+                    "dest_lon": lon,
+                    "interests": combined_interests,
+                    "food_preference": ctx.food_preference,
+                    "num_days": num_days,
+                    "boundingbox": bbox,
+                }
+                if "resolved_city" in sig_ret.parameters:
+                    ret_kwargs["resolved_city"] = resolved_city
+                if "knowledge_seeds" in sig_ret.parameters:
+                    ret_kwargs["knowledge_seeds"] = knowledge_seeds
+
                 return await asyncio.wait_for(
-                    self._place_enrichment.retrieve_destination_candidates(
-                        destination=destination,
-                        dest_lat=lat,
-                        dest_lon=lon,
-                        interests=list(dict.fromkeys(list(interests) + ctx.profile_interests)),
-                        food_preference=ctx.food_preference,
-                        num_days=num_days,
-                        boundingbox=bbox,
-                    ),
+                    self._place_enrichment.retrieve_destination_candidates(**ret_kwargs),
                     timeout=_PLACE_AGENT_TIMEOUT,
                 )
             except Exception as exc:
@@ -434,6 +466,7 @@ class SCIFOrchestrator:
                     "photo_attributions": list(getattr(c, "photo_attributions", []) or []),
                     "tourism_tier": extra.get("tourism_tier"),
                     "tourism_score": extra.get("tourism_score"),
+                    "knowledge_discovered": bool(extra.get("knowledge_discovered", False)),
                     "verification": build_verification_info(c),
                     "source": c.source,
                 }

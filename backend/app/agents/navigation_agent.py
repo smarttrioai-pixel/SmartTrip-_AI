@@ -117,6 +117,8 @@ class NavigationAgent:
                 "lat": lat,
                 "lon": lon,
                 "destination": destination,
+                "display_name": geocode_result.get("display_name") if geocode_result else None,
+                "city": geocode_result.get("city") if geocode_result else None,
                 "transport": transport,
                 "boundingbox": geocode_result.get("boundingbox") if geocode_result else None,
             },

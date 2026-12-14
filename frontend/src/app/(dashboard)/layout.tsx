@@ -1,13 +1,32 @@
+"use client";
+
 import type { ReactNode } from "react";
+import { usePathname } from "next/navigation";
 
 import { DashboardSidebar } from "@/shared/components/layout/DashboardSidebar";
 import { MobileTabBar } from "@/shared/components/layout/MobileTabBar";
+import { cn } from "@/shared/lib/utils";
 
 export default function DashboardLayout({ children }: { children: ReactNode }) {
+  const pathname = usePathname();
+  const isPlanner = pathname.startsWith("/trip-planner");
+
   return (
-    <div className="flex min-h-screen bg-ink-50 dark:bg-ink-900">
+    <div
+      className={cn(
+        "flex bg-ink-50 dark:bg-ink-900",
+        isPlanner ? "h-[100dvh] overflow-hidden" : "min-h-screen"
+      )}
+    >
       <DashboardSidebar />
-      <main className="flex-1 overflow-y-auto pb-20 lg:pb-0">{children}</main>
+      <main
+        className={cn(
+          "flex-1",
+          isPlanner ? "h-full overflow-hidden pb-16 lg:pb-0" : "overflow-y-auto pb-20 lg:pb-0"
+        )}
+      >
+        {children}
+      </main>
       <MobileTabBar />
     </div>
   );

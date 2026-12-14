@@ -66,6 +66,7 @@ class PlaceCandidate:
     price_range: str | None = None
     photo_reference: str | None = None
     photo_attributions: list[str] = field(default_factory=list)
+    summary: str | None = None
     # Extra provider-specific metadata
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -90,6 +91,7 @@ class PlaceDetails:
     price_range: str | None = None
     photo_reference: str | None = None
     photo_attributions: list[str] = field(default_factory=list)
+    summary: str | None = None
     source: str = "unknown"
     extra: dict[str, Any] = field(default_factory=dict)
 

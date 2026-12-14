@@ -102,6 +102,11 @@ export interface ActivityCardProps {
   onGetAlternatives?: (activity: Activity, dayNumber: number) => void;
   onRemove?: (activityId: string, dayNumber: number) => void;
   onMove?: (activityId: string, fromDay: number, toDay: number, newTime: string) => void;
+  /** Workspace sync & compact card controls */
+  orderNumber?: number;
+  isSelected?: boolean;
+  onSelect?: () => void;
+  compact?: boolean;
 }
 
 // ─── Main component ────────────────────────────────────────────────────────
@@ -118,10 +123,15 @@ export function ActivityCard({
   onGetAlternatives,
   onRemove,
   onMove,
+  orderNumber,
+  isSelected = false,
+  onSelect,
+  compact = false,
 }: ActivityCardProps) {
   const router = useRouter();
   const [showWhy, setShowWhy] = useState(false);
   const [showRejectMenu, setShowRejectMenu] = useState(false);
+  const [expanded, setExpanded] = useState(!compact);
 
   // Prefer inline enrichment when it already comes from Google Places (never downgrade to fallback)
   const inline = activity.placeEnrichment;
@@ -217,19 +227,39 @@ export function ActivityCard({
 
   return (
     <div
-      className={`overflow-hidden rounded-xl border transition-shadow hover:shadow-sm ${
-        isRejected
+      onClick={onSelect}
+      className={`overflow-hidden rounded-xl border transition-all ${
+        onSelect ? "cursor-pointer" : ""
+      } ${
+        isSelected
+          ? "border-brand-500 bg-brand-50/20 ring-2 ring-brand-500/25 shadow-sm dark:border-brand-400 dark:bg-brand-900/15"
+          : isRejected
           ? "border-red-100 bg-red-50/30 dark:border-red-900/30 dark:bg-red-950/10"
           : userRejected
           ? "border-orange-100 bg-orange-50/20 dark:border-orange-900/20 dark:bg-orange-950/10"
           : userAccepted
           ? "border-green-100 bg-green-50/20 dark:border-green-900/20 dark:bg-green-950/10"
-          : "border-ink-100 bg-white dark:border-ink-700 dark:bg-ink-900"
+          : "border-ink-100 bg-white hover:border-ink-200 hover:shadow-sm dark:border-ink-700 dark:bg-ink-900"
       }`}
     >
       <div className="flex flex-col sm:flex-row">
         {/* Image / Category placeholder */}
-        <div className="relative h-36 w-full shrink-0 bg-ink-100 dark:bg-ink-800 sm:h-auto sm:w-36">
+        <div
+          className={`relative shrink-0 bg-ink-100 dark:bg-ink-800 ${
+            compact ? "h-32 w-full sm:h-auto sm:w-28" : "h-36 w-full sm:h-auto sm:w-36"
+          }`}
+        >
+          {orderNumber != null && (
+            <span
+              className={`absolute top-2 left-2 z-10 flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-bold text-white shadow ${
+                (activity.category || "").toLowerCase() === "meal"
+                  ? "bg-amber-600"
+                  : "bg-brand-600"
+              }`}
+            >
+              {orderNumber}
+            </span>
+          )}
           {imageUrl ? (
             // eslint-disable-next-line @next/next/no-img-element
             <>
@@ -277,14 +307,19 @@ export function ActivityCard({
 
         {/* Content */}
         <div className="flex flex-1 flex-col gap-2 p-4">
-          {/* Time + title row */}
+          {/* Time + duration + title row */}
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
-              <p className="flex items-center gap-1.5 text-xs font-medium text-ink-400 dark:text-ink-500">
+              <p className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-ink-400 dark:text-ink-500">
                 <ClockIcon className="h-3 w-3 shrink-0" />
                 {activity.arrivalTime && activity.departureTime
                   ? `${activity.arrivalTime} – ${activity.departureTime}`
                   : activity.time}
+                {activity.duration_minutes != null && activity.duration_minutes > 0 && (
+                  <span className="rounded bg-ink-50 px-1.5 py-0.5 text-[10px] text-ink-500 dark:bg-ink-800 dark:text-ink-400">
+                    {activity.duration_minutes}m
+                  </span>
+                )}
                 {activity.mealType && (
                   <>
                     <span className="text-ink-200 dark:text-ink-700">·</span>
@@ -323,9 +358,26 @@ export function ActivityCard({
           </div>
 
           {/* Description */}
-          <p className="text-sm text-ink-500 dark:text-ink-400 leading-relaxed">
+          <p className={`text-sm text-ink-500 dark:text-ink-400 leading-relaxed ${compact && !expanded ? "line-clamp-2" : ""}`}>
             {activity.description}
           </p>
+
+          {compact && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setExpanded((v) => !v);
+              }}
+              className="self-start text-[11px] font-medium text-brand-600 hover:underline dark:text-brand-400 flex items-center gap-0.5"
+            >
+              {expanded ? (
+                <>Hide details <ChevronUp className="h-3 w-3" /></>
+              ) : (
+                <>More details <ChevronDown className="h-3 w-3" /></>
+              )}
+            </button>
+          )}
 
           {/* Wikipedia summary if available */}
           {wikipediaSummary && (
@@ -434,31 +486,34 @@ export function ActivityCard({
                 ? `AI est. ${activity.estimatedCost.toLocaleString()} ${currency}`
                 : "Price unavailable"}
             </span>
-            {phoneNumber && (
+            {phoneNumber && expanded && (
               <a
                 href={`tel:${phoneNumber}`}
+                onClick={(e) => e.stopPropagation()}
                 className="flex items-center gap-1 text-ink-500 hover:underline dark:text-ink-400"
               >
                 <Phone className="h-3 w-3 shrink-0" />
                 {phoneNumber}
               </a>
             )}
-            {googleMapsUrl && (
+            {googleMapsUrl && expanded && (
               <a
                 href={googleMapsUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => e.stopPropagation()}
                 className="flex items-center gap-1 font-medium text-brand-600 hover:underline dark:text-brand-400"
               >
                 <ExternalLink className="h-3 w-3 shrink-0" />
                 Google Maps
               </a>
             )}
-            {websiteUrl && (
+            {websiteUrl && expanded && (
               <a
                 href={websiteUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => e.stopPropagation()}
                 className="flex items-center gap-1 text-ink-500 hover:underline dark:text-ink-400"
               >
                 <ExternalLink className="h-3 w-3 shrink-0" />
@@ -507,7 +562,7 @@ export function ActivityCard({
           )}
 
           {/* Action buttons row */}
-          <div className="mt-1 flex flex-wrap items-center gap-2">
+          <div className="mt-1 flex flex-wrap items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
             <Button
               size="sm"
               variant="outline"

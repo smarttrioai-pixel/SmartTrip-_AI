@@ -1697,6 +1697,7 @@ class PlanningEngine:
             safety_agent=SafetyAgent(risk_engine),
             user_profile_engine=user_profile_engine,
             place_enrichment_service=place_enrichment_service,
+            llm_service=llm_service,
         )
 
     async def generate_plan(self, user_id: str, request: GenerateItineraryRequest) -> RawPlan:
@@ -2943,10 +2944,22 @@ class PlanningEngine:
             for c in pre_pool_all
             if c.get("place_id") and str(c.get("place_id")) not in selected_ids
         ]
+        selected_names = [str(a.get("title") or "") for a in selected_attractions if a.get("title")]
         coverage_dict["attractions_selected"] = len(selected_attractions)
+        coverage_dict["candidates_selected_in_final_itinerary"] = len(selected_attractions)
+        coverage_dict["selected_candidate_names"] = selected_names[:30]
         coverage_dict["attractions_omitted"] = len(omitted_list)
         coverage_dict["omission_reasons"] = omitted_list[:15]
         coverage_dict["final_category_distribution"] = final_cat_dist
+        stage_trace = list(coverage_dict.get("stage_trace") or [])
+        stage_trace.append({
+            "stage": "selected_in_final_itinerary",
+            "received": len(pre_pool_all),
+            "removed": len(omitted_list),
+            "remaining": len(selected_attractions),
+            "names": selected_names[:25],
+        })
+        coverage_dict["stage_trace"] = stage_trace
         planning_ctx.destination_coverage = coverage_dict
 
         fallback_reason = (
