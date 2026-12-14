@@ -95,6 +95,14 @@ interface ActivityDto {
   website?: string | null;
   google_maps_url?: string | null;
   business_status?: string | null;
+  arrival_time?: string | null;
+  departure_time?: string | null;
+  opening_hours?: string | null;
+  availability_status?: string | null;
+  availability_note?: string | null;
+  duration_minutes?: number | null;
+  travel_time_minutes?: number | null;
+  travel_mode?: string | null;
 }
 
 interface DayPlanDto {
@@ -226,6 +234,14 @@ export function toTrip(dto: TripDto): Trip {
         photoAttributions: a.photo_attributions ?? null,
         tourismTier: a.tourism_tier ?? null,
         tourismScore: a.tourism_score ?? null,
+        arrivalTime: a.arrival_time ?? null,
+        departureTime: a.departure_time ?? null,
+        openingHours: a.opening_hours ?? null,
+        availabilityStatus: a.availability_status ?? null,
+        availabilityNote: a.availability_note ?? null,
+        duration_minutes: a.duration_minutes ?? null,
+        travel_time_minutes: a.travel_time_minutes ?? null,
+        travel_mode: a.travel_mode ?? null,
         website: a.website,
         googleMapsUrl: a.google_maps_url,
         businessStatus: a.business_status,

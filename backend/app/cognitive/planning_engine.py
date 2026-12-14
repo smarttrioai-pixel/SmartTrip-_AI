@@ -97,7 +97,17 @@ from app.cognitive.live_context import (
     LiveContext,
     PipelineStage,
 )
-from app.cognitive.live_context_engine import LiveContextEngine, evaluate_visit_window
+from app.cognitive.live_context_engine import (
+    AVAILABILITY_CONFIRMED_CLOSED,
+    AVAILABILITY_CONFIRMED_OPEN,
+    AVAILABILITY_HOURS_UNAVAILABLE,
+    AVAILABILITY_TEMPORARILY_CLOSED,
+    AVAILABILITY_UNKNOWN,
+    LiveContextEngine,
+    evaluate_visit_window,
+    get_destination_timezone_name,
+    parse_open_intervals_for_date,
+)
 from app.cognitive.memory_engine import MemoryEngine
 from app.cognitive.destination_intelligence import (
     are_near_duplicate_places,
@@ -282,6 +292,7 @@ def _build_backfill_activity(cand: dict, destination: str, time_str: str) -> dic
         "website": cand.get("website"),
         "google_maps_url": cand.get("google_maps_url"),
         "business_status": cand.get("business_status"),
+        "opening_hours": cand.get("opening_hours"),
         "place_enrichment": {
             "found": True,
             "matched_place_name": name,
@@ -297,6 +308,10 @@ def _build_backfill_activity(cand: dict, destination: str, time_str: str) -> dic
             "lat": cand.get("lat"),
             "lon": cand.get("lon"),
             "opening_hours": cand.get("opening_hours"),
+            "opening_hours_source": cand.get("opening_hours_source"),
+            "opening_periods": list(cand.get("opening_periods") or []),
+            "special_days": list(cand.get("special_days") or []),
+            "utc_offset_minutes": cand.get("utc_offset_minutes"),
             "place_types": place_types,
             "category": canon_cat,
             "phone_number": cand.get("phone_number"),
@@ -436,6 +451,10 @@ def _build_enrichment_from_pre_cand(cand: dict, *, is_meal: bool, destination: s
         "lat": cand.get("lat"),
         "lon": cand.get("lon"),
         "opening_hours": cand.get("opening_hours"),
+        "opening_hours_source": cand.get("opening_hours_source"),
+        "opening_periods": list(cand.get("opening_periods") or []),
+        "special_days": list(cand.get("special_days") or []),
+        "utc_offset_minutes": cand.get("utc_offset_minutes"),
         "place_types": place_types,
         "category": canon_cat,
         "display_category": cand.get("display_category") or classify_experience_category(
@@ -830,6 +849,7 @@ def _apply_candidate_to_activity(
     activity["website"] = enr.get("website")
     activity["google_maps_url"] = enr.get("google_maps_url")
     activity["business_status"] = enr.get("business_status")
+    activity["opening_hours"] = enr.get("opening_hours")
 
 
 def _day_attraction_centroid(day: dict, fallback_lat: float | None, fallback_lon: float | None) -> tuple[float | None, float | None]:
@@ -1032,6 +1052,174 @@ def _resolve_distant_excursions(
     return adjustments
 
 
+def _activity_hours_bundle(act: dict) -> tuple[str | None, str | None, list[dict] | None, list[dict] | None]:
+    enr = act.get("place_enrichment") or {}
+    return (
+        enr.get("opening_hours") or act.get("opening_hours"),
+        enr.get("business_status") or act.get("business_status"),
+        enr.get("special_days") or act.get("special_days"),
+        enr.get("opening_periods") or act.get("opening_periods"),
+    )
+
+
+def _cand_hours_bundle(cand: dict) -> tuple[str | None, str | None, list[dict] | None, list[dict] | None]:
+    return (
+        cand.get("opening_hours"),
+        cand.get("business_status"),
+        cand.get("special_days"),
+        cand.get("opening_periods"),
+    )
+
+
+def _infer_meal_role(act: dict) -> str:
+    mt = str(act.get("meal_type") or "").lower().strip()
+    if mt in ("breakfast", "lunch", "dinner"):
+        return mt
+    title_low = str(act.get("title") or "").lower()
+    for role in ("breakfast", "lunch", "dinner"):
+        if role in title_low:
+            return role
+    t_min = _time_key(str(act.get("time") or "12:30 PM"))
+    if t_min < 11 * 60:
+        return "breakfast"
+    if t_min < 16 * 60 + 30:
+        return "lunch"
+    return "dinner"
+
+
+def _meal_target_window(meal_role: str) -> tuple[int, int]:
+    if meal_role == "breakfast":
+        return (7 * 60 + 30, 10 * 60 + 30)
+    if meal_role == "lunch":
+        return (12 * 60, 15 * 60 + 30)
+    return (18 * 60 + 30, 22 * 60 + 30)
+
+
+def _interval_fits(
+    intervals_min: list[tuple[int, int]],
+    earliest_min: int,
+    dur_min: int,
+    *,
+    window_bounds: tuple[int, int] | None = None,
+) -> int | None:
+    """Return earliest arrival_min >= earliest_min fitting dur_min inside any open interval."""
+    if not intervals_min:
+        return earliest_min
+    best: int | None = None
+    for o_min, c_min in intervals_min:
+        eff_e = earliest_min
+        if window_bounds is not None:
+            wb_s, wb_e = window_bounds
+            if c_min < wb_s or o_min > wb_e:
+                continue
+            eff_e = max(eff_e, wb_s)
+        cand_start = max(eff_e, o_min)
+        if cand_start + dur_min <= c_min:
+            if window_bounds is not None and cand_start > window_bounds[1]:
+                continue
+            if best is None or cand_start < best:
+                best = cand_start
+    return best
+
+
+def _find_open_replacement_candidate(
+    pool: list[dict],
+    used_place_ids: set[str],
+    day_date: date,
+    earliest_min: int,
+    dur_min: int,
+    *,
+    is_meal: bool,
+    meal_role: str | None = None,
+    disliked_cats: set[str] | None = None,
+    used_rest_names: set[str] | None = None,
+    anchor_lat: float | None = None,
+    anchor_lon: float | None = None,
+) -> dict | None:
+    wb = _meal_target_window(meal_role or "lunch") if is_meal else None
+    eligible: list[tuple[tuple[int, int, float, float], dict]] = []
+    for cand in pool:
+        pid = str(cand.get("place_id") or "")
+        if not pid or pid in used_place_ids:
+            continue
+        cat_low = str(cand.get("category") or "").lower()
+        if not is_meal:
+            if cat_low == "meal" or (disliked_cats and cat_low in disliked_cats):
+                continue
+            if cand.get("is_excursion"):
+                continue
+        else:
+            cname = str(cand.get("name") or "").lower().strip()
+            if used_rest_names and cname in used_rest_names:
+                continue
+        raw_h, bstat, sdays, periods = _cand_hours_bundle(cand)
+        if str(bstat or "").upper() in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
+            continue
+        parsed = parse_open_intervals_for_date(
+            raw_h, day_date, special_days=sdays, opening_periods=periods, business_status=bstat
+        )
+        if parsed["closed_all_day"] is True:
+            continue
+        ivs_min = [(int(round(o * 60)), int(round(c * 60))) for o, c in (parsed["intervals"] or [])]
+        if ivs_min:
+            slot = _interval_fits(ivs_min, earliest_min, dur_min, window_bounds=wb)
+            if slot is None:
+                continue
+            has_known_open = 0
+        else:
+            has_known_open = 1
+
+        dist = (
+            _haversine_km(anchor_lat, anchor_lon, float(cand["lat"]), float(cand["lon"]))
+            if (anchor_lat is not None and anchor_lon is not None and cand.get("lat") is not None and cand.get("lon") is not None)
+            else 0.0
+        )
+        prov_rank = 0 if cand.get("source") == "google" else 1
+        t_score = -float(cand.get("tourism_score") or cand.get("rating") or 0.0)
+        eligible.append(((has_known_open, prov_rank, t_score, dist), cand))
+
+    if not eligible:
+        return None
+    eligible.sort(key=lambda x: x[0])
+    return eligible[0][1]
+
+
+def _set_activity_schedule_fields(
+    act: dict,
+    day_date: date,
+    arrival_min: int,
+    dur_min: int,
+    travel_min: int,
+    *,
+    travel_mode: str | None = None,
+) -> dict[str, Any]:
+    raw_h, bstat, sdays, periods = _activity_hours_bundle(act)
+    arrival_str = _format_minutes_12h(arrival_min)
+    departure_str = _format_minutes_12h(arrival_min + dur_min)
+    act["time"] = arrival_str
+    act["arrival_time"] = arrival_str
+    act["departure_time"] = departure_str
+    act["duration_minutes"] = dur_min
+    act["preferred_duration_minutes"] = dur_min
+    act["travel_time_minutes"] = max(0, int(travel_min))
+    if travel_mode is not None:
+        act["travel_mode"] = travel_mode
+    act["opening_hours"] = raw_h
+
+    win = evaluate_visit_window(
+        raw_h,
+        day_date,
+        arrival_str,
+        visit_duration_minutes=dur_min,
+        business_status=bstat,
+        special_days=sdays,
+        opening_periods=periods,
+    )
+    act["availability_status"] = win["availability_status"]
+    act["availability_note"] = win["reason"]
+    return win
+
+
 def _enforce_opening_hours_schedule(
     days: list[dict],
     start_date: date,
@@ -1043,104 +1231,376 @@ def _enforce_opening_hours_schedule(
     disliked_cats: set[str],
 ) -> int:
     """
-    Check every scheduled activity's arrival + duration against verified opening hours.
-    Reschedules earlier if closing time overflows (e.g. 4:00 PM vs 4:30 PM close) or
-    replaces impossible closed stops with an open nearby candidate.
+    Availability-first chronological scheduler & strict final validator.
+
+    1. Replace venues closed on `day_date` (weekly closure, specialDays, CLOSED_TEMPORARILY/PERMANENTLY).
+    2. Partition morning vs afternoon attractions by open windows (never place afternoon-only
+       places like 2:00 PM open in morning slots; place early-closing stops like 5:00 PM close
+       before late-evening venues).
+    3. Allocate sequential arrival_time / departure_time with road travel estimate + 10 min buffer,
+       guaranteeing arrival >= open and departure <= close across ALL daily open intervals
+       (handling split restaurant sessions, multi-session temples, overnight hours).
+    4. Swap/move across days or replace with open alternatives when any slot conflicts.
+    5. Run final strict validator and attach availability_status, availability_note, arrival_time,
+       departure_time, opening_hours, duration_minutes on every activity.
     """
-    pool = list(getattr(planning_ctx, "candidate_attractions", None) or [])
+    attr_pool = list(getattr(planning_ctx, "candidate_attractions", None) or [])
+    rest_pool = list(getattr(planning_ctx, "candidate_restaurants", None) or [])
+    used_rest_names: set[str] = {
+        str((a.get("place_enrichment") or {}).get("matched_place_name") or a.get("title") or "").lower().strip()
+        for d in days
+        for a in d.get("activities", [])
+        if str(a.get("category") or "").lower() == "meal"
+    }
     fixes = 0
 
     for day_idx, day in enumerate(days):
         day_date = start_date + timedelta(days=day_idx)
-        acts = day.get("activities", [])
-        changed = False
+        acts = list(day.get("activities", []) or [])
+        if not acts:
+            continue
 
-        for act in list(acts):
-            if str(act.get("category") or "").lower() == "meal":
-                continue
+        # Step 1: Exclude/replace venues confirmed closed all day or permanently/temporarily closed
+        for act in acts:
+            is_meal = str(act.get("category") or "").lower() == "meal"
+            raw_h, bstat, sdays, periods = _activity_hours_bundle(act)
+            parsed = parse_open_intervals_for_date(
+                raw_h, day_date, special_days=sdays, opening_periods=periods, business_status=bstat
+            )
+            if parsed["closed_all_day"] is True:
+                dur_min = int(
+                    act.get("preferred_duration_minutes")
+                    or act.get("duration_minutes")
+                    or (45 if is_meal else 90)
+                )
+                meal_role = _infer_meal_role(act) if is_meal else None
+                enr = act.get("place_enrichment") or {}
+                rep = _find_open_replacement_candidate(
+                    rest_pool if is_meal else attr_pool,
+                    used_place_ids,
+                    day_date,
+                    12 * 60 + 30 if meal_role == "lunch" else (19 * 60 if meal_role == "dinner" else 9 * 60 + 30),
+                    dur_min,
+                    is_meal=is_meal,
+                    meal_role=meal_role,
+                    disliked_cats=disliked_cats,
+                    used_rest_names=used_rest_names if is_meal else None,
+                    anchor_lat=enr.get("lat") if isinstance(enr.get("lat"), (int, float)) else dest_lat,
+                    anchor_lon=enr.get("lon") if isinstance(enr.get("lon"), (int, float)) else dest_lon,
+                )
+                if rep is not None:
+                    old_pid = act.get("place_id")
+                    old_title = act.get("title")
+                    if old_pid:
+                        used_place_ids.discard(str(old_pid))
+                    _apply_candidate_to_activity(act, rep, destination, is_meal=is_meal, meal_type=meal_role)
+                    used_place_ids.add(str(rep["place_id"]))
+                    if is_meal:
+                        used_rest_names.add(str(rep.get("name") or "").lower().strip())
+                    logger.info(
+                        "OPENING_HOURS_REPLACED closed=%r (%s) with=%r on %s",
+                        old_title, parsed["reason"], rep.get("name"), day_date.isoformat(),
+                    )
+                    fixes += 1
+
+        # Step 2: Availability-aware bucket ordering around Breakfast / Lunch / Dinner
+        breakfast_acts: list[dict] = []
+        lunch_acts: list[dict] = []
+        dinner_acts: list[dict] = []
+        attr_acts: list[dict] = []
+        for a in acts:
+            if str(a.get("category") or "").lower() == "meal":
+                role = _infer_meal_role(a)
+                a["meal_type"] = role
+                if role == "breakfast":
+                    breakfast_acts.append(a)
+                elif role == "lunch":
+                    lunch_acts.append(a)
+                else:
+                    dinner_acts.append(a)
+            else:
+                attr_acts.append(a)
+
+        # Split attractions into morning-eligible vs afternoon-mandatory / late-flexible
+        morning_attrs: list[dict] = []
+        afternoon_attrs: list[dict] = []
+        for a in attr_acts:
+            raw_h, bstat, sdays, periods = _activity_hours_bundle(a)
+            parsed = parse_open_intervals_for_date(
+                raw_h, day_date, special_days=sdays, opening_periods=periods, business_status=bstat
+            )
+            ivs = parsed["intervals"]
+            if ivs and min(o for o, _ in ivs) >= 12.25:
+                # Opens in afternoon (e.g. 2:00 PM TU-142 Aircraft Museum) -> MUST go in afternoon block
+                afternoon_attrs.append(a)
+            elif ivs and max(c for _, c in ivs) <= 17.5:
+                # Closes by 5:30 PM (e.g. Zoo closing at 5:00 PM) -> place early
+                morning_attrs.append(a)
+            elif len(morning_attrs) <= len(afternoon_attrs):
+                morning_attrs.append(a)
+            else:
+                afternoon_attrs.append(a)
+
+        # Keep max ~3 stops before lunch if overloaded, shifting later-closing stops to afternoon
+        while len(morning_attrs) > 3:
+            # Prefer moving a stop that stays open past 6:30 PM
+            move_idx = next(
+                (
+                    idx for idx in range(len(morning_attrs) - 1, -1, -1)
+                    if not (
+                        parse_open_intervals_for_date(*_activity_hours_bundle(morning_attrs[idx])[:1], day_date, special_days=_activity_hours_bundle(morning_attrs[idx])[2], opening_periods=_activity_hours_bundle(morning_attrs[idx])[3], business_status=_activity_hours_bundle(morning_attrs[idx])[1])["intervals"]
+                        and max(c for _, c in parse_open_intervals_for_date(*_activity_hours_bundle(morning_attrs[idx])[:1], day_date, special_days=_activity_hours_bundle(morning_attrs[idx])[2], opening_periods=_activity_hours_bundle(morning_attrs[idx])[3], business_status=_activity_hours_bundle(morning_attrs[idx])[1])["intervals"]) <= 17.5
+                    )
+                ),
+                len(morning_attrs) - 1,
+            )
+            afternoon_attrs.insert(0, morning_attrs.pop(move_idx))
+
+        # Order each block: earliest-closing stops first when close_hr <= 17.5 so Zoo never hits 5 PM cutoff
+        def _close_priority(a: dict) -> tuple[int, float]:
+            raw_h, bstat, sdays, periods = _activity_hours_bundle(a)
+            ivs = parse_open_intervals_for_date(
+                raw_h, day_date, special_days=sdays, opening_periods=periods, business_status=bstat
+            )["intervals"]
+            if not ivs:
+                return (1, 24.0)
+            earliest_open = min(o for o, _ in ivs)
+            latest_close = max(c for _, c in ivs)
+            if latest_close <= 17.5:
+                return (0, latest_close)
+            return (1, earliest_open)
+
+        if len(afternoon_attrs) > 1:
+            early_close_pm = [a for a in afternoon_attrs if _close_priority(a)[0] == 0]
+            rest_pm = [a for a in afternoon_attrs if _close_priority(a)[0] != 0]
+            afternoon_attrs = early_close_pm + rest_pm
+
+        ordered_day = breakfast_acts + morning_attrs + lunch_acts + afternoon_attrs + dinner_acts
+
+        # Step 3: Chronological Availability-First Allocation with travel + buffer
+        prev_lat: float | None = None
+        prev_lon: float | None = None
+        prev_dep_min: int | None = None
+
+        for idx_in_day, act in enumerate(ordered_day):
+            is_meal = str(act.get("category") or "").lower() == "meal"
+            meal_role = _infer_meal_role(act) if is_meal else None
             enr = act.get("place_enrichment") or {}
-            raw_hours = enr.get("opening_hours") or act.get("opening_hours")
-            if not raw_hours:
-                continue
-            dur_min = int(act.get("preferred_duration_minutes") or act.get("duration_minutes") or 75)
-            win = evaluate_visit_window(raw_hours, day_date, str(act.get("time") or "10:00 AM"), dur_min)
-            if win["status"] == "open" or win["status"] == "unknown":
-                continue
+            lat = enr.get("lat")
+            lon = enr.get("lon")
+            is_exc = bool(enr.get("is_excursion")) or is_distant_excursion(lat, lon, dest_lat, dest_lon)[0]
+            default_dur = 45 if meal_role == "breakfast" else (60 if is_meal else (180 if is_exc else 90))
+            dur_min = int(act.get("preferred_duration_minutes") or act.get("duration_minutes") or default_dur)
 
-            sug_time = win.get("suggested_time")
-            if win["status"] == "exceeds_closing" and sug_time:
-                logger.info(
-                    "OPENING_HOURS_RESCHEDULE place=%r old_time=%r suggested=%r reason=%r",
-                    act.get("title"), act.get("time"), sug_time, win["reason"],
-                )
-                act["time"] = sug_time
-                act["opening_hours_adjusted"] = True
-                changed = True
-                fixes += 1
-                continue
+            travel_min = 0
+            travel_mode = act.get("travel_mode")
+            if (
+                prev_lat is not None
+                and prev_lon is not None
+                and isinstance(lat, (int, float))
+                and isinstance(lon, (int, float))
+            ):
+                dist_km = _haversine_km(float(prev_lat), float(prev_lon), float(lat), float(lon))
+                travel_min = estimate_travel_minutes(dist_km)
+                act["distance_km"] = round(dist_km, 2)
+                if travel_mode is None:
+                    travel_mode = "walk" if dist_km <= 1.2 else "drive"
 
-            # Closed all day or no open window on this day -> swap with open unused attraction
-            open_replacements = []
-            for cand in pool:
-                pid = str(cand.get("place_id") or "")
-                if not pid or pid in used_place_ids:
-                    continue
-                if str(cand.get("category") or "").lower() in ("meal",) or str(cand.get("category") or "").lower() in disliked_cats:
-                    continue
-                if cand.get("business_status") in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY"):
-                    continue
-                if cand.get("is_excursion"):
-                    continue
-                c_win = evaluate_visit_window(
-                    cand.get("opening_hours"), day_date, str(act.get("time") or "10:00 AM"), dur_min
-                )
-                if c_win["status"] in ("open", "unknown"):
-                    open_replacements.append(cand)
-            if open_replacements:
-                rep = open_replacements[0]
-                old_title = act.get("title")
-                old_pid = act.get("place_id")
-                if old_pid:
-                    used_place_ids.discard(str(old_pid))
-                _apply_candidate_to_activity(act, rep, destination, is_meal=False)
-                used_place_ids.add(str(rep["place_id"]))
-                logger.info(
-                    "OPENING_HOURS_REPLACED closed=%r (%s) with=%r",
-                    old_title, win["reason"], rep.get("name"),
-                )
-                changed = True
-                fixes += 1
+            buffer_min = 10 if prev_dep_min is not None else 0
+            floor_min = (prev_dep_min + travel_min + buffer_min) if prev_dep_min is not None else (7 * 60 + 30 if meal_role == "breakfast" else 7 * 60)
 
-        if changed:
-            _validate_and_space_day_schedule([day], destination)
-            # Final re-verify after re-spacing: if shifting pushed another early-closing venue
-            # past its closing time, swap order cleanly with any later-closing attraction.
-            rechecked = day.get("activities", [])
-            attr_indices = [idx for idx, a in enumerate(rechecked) if str(a.get("category") or "").lower() != "meal"]
-            for idx in attr_indices:
-                a = rechecked[idx]
-                enr_a = a.get("place_enrichment") or {}
-                rh = enr_a.get("opening_hours") or a.get("opening_hours")
-                if not rh:
-                    continue
-                dur_a = int(a.get("preferred_duration_minutes") or 75)
-                w2 = evaluate_visit_window(rh, day_date, str(a.get("time") or "10:00 AM"), dur_a)
-                if w2["status"] in ("closed", "exceeds_closing"):
-                    # Swap time with earliest attraction whose venue remains open at the later time
-                    for earlier_idx in attr_indices:
-                        if earlier_idx == idx:
+            if is_meal:
+                wb_s, wb_e = _meal_target_window(meal_role or "lunch")
+                target_min = max(floor_min, wb_s if meal_role != "lunch" else 12 * 60 + 30)
+                if meal_role == "dinner":
+                    target_min = max(floor_min, 19 * 60)
+            else:
+                wb_s, wb_e = (0, 24 * 60)
+                target_min = max(floor_min, 9 * 60 if is_exc else 9 * 60 + 30)
+                # Preserve existing reasonable later slot if already after floor and valid
+                cur_t = _time_key(str(act.get("time") or ""))
+                if floor_min <= cur_t <= 21 * 60:
+                    target_min = cur_t
+
+            raw_h, bstat, sdays, periods = _activity_hours_bundle(act)
+            parsed = parse_open_intervals_for_date(
+                raw_h, day_date, special_days=sdays, opening_periods=periods, business_status=bstat
+            )
+            ivs_min = [(int(round(o * 60)), int(round(c * 60))) for o, c in (parsed["intervals"] or [])]
+
+            assigned_arrival: int | None = None
+            if parsed["closed_all_day"] is True:
+                assigned_arrival = None
+            elif not ivs_min:
+                assigned_arrival = min(target_min, 21 * 60 + 30)
+            else:
+                assigned_arrival = _interval_fits(
+                    ivs_min,
+                    floor_min if is_meal else target_min,
+                    dur_min,
+                    window_bounds=(wb_s, wb_e) if is_meal else None,
+                )
+                if assigned_arrival is None and not is_meal:
+                    # Retry starting from strict floor_min (in case target_min had kept a stale late slot)
+                    assigned_arrival = _interval_fits(ivs_min, floor_min, dur_min)
+
+            # Repair when arrival does not fit inside open intervals on day_date
+            if assigned_arrival is None:
+                repaired = False
+                # Repair Option A (attractions only): swap with an earlier attraction in this same day
+                if not is_meal and ivs_min:
+                    for earlier_act in ordered_day[:idx_in_day]:
+                        if str(earlier_act.get("category") or "").lower() == "meal":
                             continue
-                        b = rechecked[earlier_idx]
-                        if _time_key(str(b.get("time") or "")) < _time_key(str(a.get("time") or "")):
-                            t_early = b.get("time")
-                            t_late = a.get("time")
-                            b_rh = (b.get("place_enrichment") or {}).get("opening_hours")
-                            w_b_late = evaluate_visit_window(b_rh, day_date, str(t_late or ""), int(b.get("preferred_duration_minutes") or 75))
-                            w_a_early = evaluate_visit_window(rh, day_date, str(t_early or ""), dur_a)
-                            if w_a_early["status"] in ("open", "unknown") and w_b_late["status"] in ("open", "unknown"):
-                                a["time"], b["time"] = t_early, t_late
-                                break
-            sort_activities_in_days([day])
+                        e_arr = _time_key(str(earlier_act.get("time") or ""))
+                        e_dur = int(earlier_act.get("duration_minutes") or 90)
+                        if _interval_fits(ivs_min, e_arr, dur_min) is not None:
+                            e_raw, e_bs, e_sd, e_pd = _activity_hours_bundle(earlier_act)
+                            e_ivs = [
+                                (int(round(o * 60)), int(round(c * 60)))
+                                for o, c in parse_open_intervals_for_date(
+                                    e_raw, day_date, special_days=e_sd, opening_periods=e_pd, business_status=e_bs
+                                )["intervals"]
+                            ]
+                            if not e_ivs or _interval_fits(e_ivs, floor_min, e_dur) is not None:
+                                # Swap activity payloads at the two positions and re-allocate time cleanly
+                                swapped_arr = _interval_fits(ivs_min, e_arr, dur_min)
+                                e_new_arr = _interval_fits(e_ivs, max(floor_min, (swapped_arr or e_arr) + dur_min + 10), e_dur) if e_ivs else max(floor_min, (swapped_arr or e_arr) + dur_min + 10)
+                                if swapped_arr is not None and e_new_arr is not None:
+                                    _set_activity_schedule_fields(earlier_act, day_date, e_new_arr, e_dur, travel_min, travel_mode=travel_mode)
+                                    assigned_arrival = swapped_arr
+                                    # Wait: keep chronological array consistent later via sort_activities_in_days
+                                    repaired = True
+                                    fixes += 1
+                                    logger.info(
+                                        "OPENING_HOURS_SWAPPED_EARLY place=%r -> %s with %r -> %s",
+                                        act.get("title"), _format_minutes_12h(assigned_arrival),
+                                        earlier_act.get("title"), earlier_act.get("time"),
+                                    )
+                                    break
+
+                # Repair Option B: replace with an unused open attraction or open meal restaurant
+                if not repaired:
+                    rep = _find_open_replacement_candidate(
+                        rest_pool if is_meal else attr_pool,
+                        used_place_ids,
+                        day_date,
+                        max(floor_min, wb_s) if is_meal else floor_min,
+                        dur_min,
+                        is_meal=is_meal,
+                        meal_role=meal_role,
+                        disliked_cats=disliked_cats,
+                        used_rest_names=used_rest_names if is_meal else None,
+                        anchor_lat=prev_lat if prev_lat is not None else dest_lat,
+                        anchor_lon=prev_lon if prev_lon is not None else dest_lon,
+                    )
+                    if rep is not None:
+                        old_pid = act.get("place_id")
+                        old_title = act.get("title")
+                        if old_pid:
+                            used_place_ids.discard(str(old_pid))
+                        _apply_candidate_to_activity(act, rep, destination, is_meal=is_meal, meal_type=meal_role)
+                        used_place_ids.add(str(rep["place_id"]))
+                        if is_meal:
+                            used_rest_names.add(str(rep.get("name") or "").lower().strip())
+                        r_raw, r_bs, r_sd, r_pd = _activity_hours_bundle(act)
+                        r_ivs = [
+                            (int(round(o * 60)), int(round(c * 60)))
+                            for o, c in parse_open_intervals_for_date(
+                                r_raw, day_date, special_days=r_sd, opening_periods=r_pd, business_status=r_bs
+                            )["intervals"]
+                        ]
+                        assigned_arrival = (
+                            _interval_fits(
+                                r_ivs,
+                                floor_min if not is_meal else max(floor_min, wb_s),
+                                dur_min,
+                                window_bounds=(wb_s, wb_e) if is_meal else None,
+                            )
+                            if r_ivs else target_min
+                        ) or target_min
+                        fixes += 1
+                        logger.info(
+                            "OPENING_HOURS_REPLACED_SLOT old=%r with=%r at %s",
+                            old_title, rep.get("name"), _format_minutes_12h(assigned_arrival),
+                        )
+
+                if assigned_arrival is None:
+                    assigned_arrival = target_min
+
+            old_time_str = str(act.get("time") or "")
+            win_final = _set_activity_schedule_fields(
+                act,
+                day_date,
+                assigned_arrival,
+                dur_min,
+                travel_min,
+                travel_mode=travel_mode,
+            )
+            if old_time_str != act["time"]:
+                act["opening_hours_adjusted"] = True
+                fixes += 1
+            if win_final["status"] in ("closed", "exceeds_closing"):
+                act["scif_rejected"] = True
+                act["scif_rejection_reason"] = win_final["reason"]
+            else:
+                # Clear stale rejection if repair placed it validly inside open interval
+                if act.get("scif_rejected") and "closed" in str(act.get("scif_rejection_reason") or "").lower():
+                    act["scif_rejected"] = False
+                    act["scif_rejection_reason"] = None
+
+            if act["time"] != old_time_str:
+                # Keep prev_dep_min moving monotonically in chronological sequence
+                pass
+            prev_dep_min = max(prev_dep_min or 0, assigned_arrival + dur_min)
+            enr_now = act.get("place_enrichment") or {}
+            if isinstance(enr_now.get("lat"), (int, float)) and isinstance(enr_now.get("lon"), (int, float)):
+                prev_lat, prev_lon = float(enr_now["lat"]), float(enr_now["lon"])
+
+        day["activities"] = ordered_day
+        sort_activities_in_days([day])
+        # Final strict monotonic pass: recompute travel + arrival/departure invariants after sort
+        p_lat: float | None = None
+        p_lon: float | None = None
+        p_dep: int | None = None
+        for act in day.get("activities", []):
+            is_meal = str(act.get("category") or "").lower() == "meal"
+            enr_a = act.get("place_enrichment") or {}
+            lat_a = enr_a.get("lat")
+            lon_a = enr_a.get("lon")
+            t_min = 0
+            if p_lat is not None and p_lon is not None and isinstance(lat_a, (int, float)) and isinstance(lon_a, (int, float)):
+                dkm = _haversine_km(p_lat, p_lon, float(lat_a), float(lon_a))
+                t_min = estimate_travel_minutes(dkm)
+                act["distance_km"] = round(dkm, 2)
+                act["travel_mode"] = "walk" if dkm <= 1.2 else "drive"
+            dur_a = int(act.get("duration_minutes") or act.get("preferred_duration_minutes") or (60 if is_meal else 90))
+            cur_arr = _time_key(str(act.get("arrival_time") or act.get("time") or "09:30 AM"))
+            if cur_arr > 24 * 60:
+                cur_arr = 9 * 60 + 30
+            if p_dep is not None and cur_arr < p_dep + t_min + 10:
+                needed_arr = p_dep + t_min + 10
+                raw_h, bstat, sdays, periods = _activity_hours_bundle(act)
+                parsed = parse_open_intervals_for_date(
+                    raw_h, day_date, special_days=sdays, opening_periods=periods, business_status=bstat
+                )
+                ivs_min = [(int(round(o * 60)), int(round(c * 60))) for o, c in (parsed["intervals"] or [])]
+                if ivs_min:
+                    wb = _meal_target_window(_infer_meal_role(act)) if is_meal else None
+                    shifted = _interval_fits(ivs_min, needed_arr, dur_a, window_bounds=wb)
+                    if shifted is not None:
+                        cur_arr = shifted
+                else:
+                    cur_arr = min(22 * 60 + 30, needed_arr)
+            win_check = _set_activity_schedule_fields(
+                act, day_date, cur_arr, dur_a, t_min, travel_mode=act.get("travel_mode")
+            )
+            if win_check["status"] in ("closed", "exceeds_closing"):
+                act["scif_rejected"] = True
+                act["scif_rejection_reason"] = win_check["reason"]
+            p_dep = cur_arr + dur_a
+            if isinstance(lat_a, (int, float)) and isinstance(lon_a, (int, float)):
+                p_lat, p_lon = float(lat_a), float(lon_a)
 
     return fixes
 
@@ -2188,18 +2648,28 @@ class PlanningEngine:
                 available_times = [t for t in backfill_windows if t not in used_times]
                 anchor = day_anchors.get(day_idx)
 
+                day_date = request.start_date + timedelta(days=day_idx)
                 while len(genuine_attractions) < 3 and available_times:
-                    # Pick closest unused operational non-excursion attraction from pre_pool (Google + high tier first)
-                    eligible = [
-                        cand for cand in pre_pool
-                        if cand.get("place_id")
-                        and cand.get("place_id") not in used_place_ids
-                        and str(cand.get("category") or "").lower() != "meal"
-                        and str(cand.get("category") or "").lower() not in disliked_cats
-                        and cand.get("business_status") not in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY")
-                        and not cand.get("is_excursion")
-                        and not is_distant_excursion(cand.get("lat"), cand.get("lon"), enrich_lat, enrich_lon)[0]
-                    ]
+                    # Pick closest unused operational non-excursion attraction open on day_date
+                    eligible = []
+                    for cand in pre_pool:
+                        if not (
+                            cand.get("place_id")
+                            and cand.get("place_id") not in used_place_ids
+                            and str(cand.get("category") or "").lower() != "meal"
+                            and str(cand.get("category") or "").lower() not in disliked_cats
+                            and cand.get("business_status") not in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY")
+                            and not cand.get("is_excursion")
+                            and not is_distant_excursion(cand.get("lat"), cand.get("lon"), enrich_lat, enrich_lon)[0]
+                        ):
+                            continue
+                        raw_h, bstat, sdays, periods = _cand_hours_bundle(cand)
+                        parsed = parse_open_intervals_for_date(
+                            raw_h, day_date, special_days=sdays, opening_periods=periods, business_status=bstat
+                        )
+                        if parsed["closed_all_day"] is True:
+                            continue
+                        eligible.append(cand)
                     if not eligible:
                         break
                     eligible.sort(
@@ -2212,8 +2682,23 @@ class PlanningEngine:
                         )
                     )
                     next_cand = eligible[0]
-
-                    slot_time = available_times.pop(0)
+                    # Pick a backfill slot where next_cand is actually open (never place afternoon-only venue at 10 AM)
+                    chosen_slot = None
+                    for cand_slot in available_times:
+                        w_check = evaluate_visit_window(
+                            next_cand.get("opening_hours"),
+                            day_date,
+                            cand_slot,
+                            visit_duration_minutes=90,
+                            business_status=next_cand.get("business_status"),
+                            special_days=next_cand.get("special_days"),
+                            opening_periods=next_cand.get("opening_periods"),
+                        )
+                        if w_check["status"] in ("open", "unknown"):
+                            chosen_slot = cand_slot
+                            break
+                    slot_time = chosen_slot or available_times[0]
+                    available_times.remove(slot_time)
                     new_act = _build_backfill_activity(next_cand, request.destination, slot_time)
                     acts.append(new_act)
                     genuine_attractions.append(new_act)
@@ -2284,6 +2769,9 @@ class PlanningEngine:
             request.destination,
             food_preference=str(getattr(preferences, "food_preference", "") or ""),
         )
+        # 1. Geographic routing & cross-day dedup first, then strict availability-first scheduler
+        # so downstream time spacing never pushes an early-closing stop past closing time.
+        _validate_and_space_day_schedule(days, request.destination)
         hours_fixes = _enforce_opening_hours_schedule(
             days,
             request.start_date,
@@ -2294,7 +2782,6 @@ class PlanningEngine:
             enrich_lon,
             disliked_cats,
         )
-        _validate_and_space_day_schedule(days, request.destination)
 
         if used_staged_pipeline:
             for d_idx, day in enumerate(days, 1):

@@ -132,14 +132,14 @@ _SEARCH_FIELD_MASK = (
     "places.location,places.rating,places.userRatingCount,"
     "places.types,places.regularOpeningHours,places.currentOpeningHours,"
     "places.businessStatus,places.priceLevel,places.nationalPhoneNumber,"
-    "places.googleMapsUri,places.websiteUri,places.photos"
+    "places.googleMapsUri,places.websiteUri,places.photos,places.utcOffsetMinutes"
 )
 
 # Field mask for place details
 _DETAILS_FIELD_MASK = (
     "id,displayName,formattedAddress,location,rating,userRatingCount,"
     "types,regularOpeningHours,currentOpeningHours,businessStatus,"
-    "priceLevel,websiteUri,googleMapsUri,nationalPhoneNumber,photos"
+    "priceLevel,websiteUri,googleMapsUri,nationalPhoneNumber,photos,utcOffsetMinutes"
 )
 
 _PRICE_RANGE_LABELS: dict[int, str] = {
@@ -229,6 +229,161 @@ async def _post_with_retry(
     return None
 
 
+def _google_date_obj_to_iso(date_obj: Any) -> str | None:
+    if not isinstance(date_obj, dict):
+        return None
+    try:
+        y = int(date_obj["year"])
+        m = int(date_obj["month"])
+        d = int(date_obj["day"])
+        return f"{y:04d}-{m:02d}-{d:02d}"
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _google_point_to_float(pt: Any) -> float | None:
+    if not isinstance(pt, dict):
+        return None
+    try:
+        h = int(pt.get("hour", 0))
+        m = int(pt.get("minute", 0))
+        return h + (m / 60.0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_opening_hours_metadata(place_data: dict[str, Any]) -> dict[str, Any]:
+    """
+    Extract normalized opening-hours string, structured periods (Monday=0..Sunday=6),
+    date-specific specialDays closures/overrides, and UTC offset from Google Places API (New).
+    Prefers currentOpeningHours over regularOpeningHours. Never fabricates hours.
+    """
+    selected_key: str | None = None
+    hours_obj: dict[str, Any] | None = None
+    for key in ("currentOpeningHours", "regularOpeningHours"):
+        obj = place_data.get(key)
+        if isinstance(obj, dict) and obj:
+            selected_key = key
+            hours_obj = obj
+            break
+
+    raw_hours: str | None = None
+    structured_periods: list[dict[str, Any]] = []
+    special_days_map: dict[str, dict[str, Any]] = {}
+
+    if hours_obj:
+        descriptions = hours_obj.get("weekdayDescriptions")
+        if descriptions and isinstance(descriptions, list):
+            cleaned = [str(d).strip() for d in descriptions[:7] if str(d).strip()]
+            if cleaned:
+                raw_hours = "; ".join(cleaned)
+
+        # Parse structured periods (Google day: 0=Sun..6=Sat -> Python: (day-1)%7)
+        date_intervals: dict[str, list[list[float]]] = {}
+        for period in hours_obj.get("periods") or []:
+            if not isinstance(period, dict):
+                continue
+            op = period.get("open") or {}
+            cl = period.get("close") or {}
+            op_date_iso = _google_date_obj_to_iso(op.get("date"))
+            o_hr = _google_point_to_float(op)
+            c_hr = _google_point_to_float(cl) if cl else (24.0 if o_hr == 0.0 else None)
+
+            if op_date_iso is not None:
+                if o_hr is not None and c_hr is not None:
+                    eff_c = c_hr if c_hr > o_hr else c_hr + 24.0
+                    date_intervals.setdefault(op_date_iso, []).append([round(o_hr, 4), round(eff_c, 4)])
+                continue
+
+            g_day = op.get("day")
+            if g_day is None or o_hr is None:
+                continue
+            try:
+                py_weekday = (int(g_day) - 1) % 7
+            except (TypeError, ValueError):
+                continue
+            if not cl:
+                # Google omits close only when venue is open 24 hours continuously
+                structured_periods.append({
+                    "weekday": py_weekday,
+                    "open_hour": 0.0,
+                    "close_hour": 24.0,
+                })
+            elif c_hr is not None:
+                close_g_day = cl.get("day")
+                crosses = (
+                    (close_g_day is not None and int(close_g_day) != int(g_day))
+                    or c_hr <= o_hr
+                )
+                eff_c = c_hr + 24.0 if crosses and c_hr <= o_hr else c_hr
+                structured_periods.append({
+                    "weekday": py_weekday,
+                    "open_hour": round(o_hr, 4),
+                    "close_hour": round(eff_c, 4),
+                })
+
+        # Special exception dates (holiday closures or altered date-specific hours)
+        for sd in hours_obj.get("specialDays") or []:
+            if not isinstance(sd, dict):
+                continue
+            sd_iso = _google_date_obj_to_iso(sd.get("date"))
+            if not sd_iso:
+                continue
+            intervals = date_intervals.get(sd_iso, [])
+            special_days_map[sd_iso] = {
+                "date": sd_iso,
+                "closed": len(intervals) == 0,
+                "open_intervals": intervals,
+                "exceptional": bool(sd.get("exceptional", True)),
+            }
+        # Also retain any dated currentOpeningHours periods even if not duplicated in specialDays
+        cur_obj = place_data.get("currentOpeningHours")
+        if isinstance(cur_obj, dict) and date_intervals:
+            for d_iso, ivs in date_intervals.items():
+                if d_iso not in special_days_map:
+                    special_days_map[d_iso] = {
+                        "date": d_iso,
+                        "closed": len(ivs) == 0,
+                        "open_intervals": ivs,
+                        "exceptional": True,
+                    }
+
+        # If Google omitted weekdayDescriptions but returned periods, synthesize clean string
+        if not raw_hours and structured_periods:
+            day_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+            by_wd: dict[int, list[str]] = {i: [] for i in range(7)}
+            for p in structured_periods:
+                o_m = int(round(p["open_hour"] * 60))
+                c_m = int(round((p["close_hour"] % 24.0) * 60))
+                if p["open_hour"] == 0.0 and p["close_hour"] == 24.0:
+                    by_wd[p["weekday"]].append("Open 24 hours")
+                else:
+                    oh24, om = divmod(o_m, 60)
+                    ch24, cm = divmod(c_m, 60)
+                    o_str = f"{oh24 % 12 or 12}:{om:02d} {'AM' if oh24 < 12 else 'PM'}"
+                    c_str = f"{ch24 % 12 or 12}:{cm:02d} {'AM' if ch24 < 12 else 'PM'}"
+                    by_wd[p["weekday"]].append(f"{o_str} - {c_str}")
+            lines = [
+                f"{day_names[wd]}: {', '.join(by_wd[wd]) if by_wd[wd] else 'Closed'}"
+                for wd in range(7)
+            ]
+            raw_hours = "; ".join(lines)
+
+    utc_offset = place_data.get("utcOffsetMinutes")
+    try:
+        utc_offset_int = int(utc_offset) if utc_offset is not None else None
+    except (TypeError, ValueError):
+        utc_offset_int = None
+
+    return {
+        "opening_hours": raw_hours,
+        "opening_hours_source": selected_key or "unavailable",
+        "opening_periods": structured_periods,
+        "special_days": sorted(special_days_map.values(), key=lambda x: x["date"]),
+        "utc_offset_minutes": utc_offset_int,
+    }
+
+
 def _parse_opening_hours(place_data: dict[str, Any]) -> str | None:
     """
     Extract a simplified opening-hours string from a Google Places result.
@@ -236,15 +391,7 @@ def _parse_opening_hours(place_data: dict[str, Any]) -> str | None:
     Tries currentOpeningHours first (live data), then regularOpeningHours.
     Returns None if unavailable — never fabricates.
     """
-    for key in ("currentOpeningHours", "regularOpeningHours"):
-        hours_obj = place_data.get(key)
-        if not hours_obj:
-            continue
-        # weekdayDescriptions is a list like ["Monday: 9:00 AM – 5:00 PM", ...]
-        descriptions = hours_obj.get("weekdayDescriptions")
-        if descriptions and isinstance(descriptions, list):
-            return "; ".join(descriptions[:7])
-    return None
+    return _parse_opening_hours_metadata(place_data).get("opening_hours")
 
 
 def _parse_business_status(place_data: dict[str, Any]) -> str | None:
@@ -312,6 +459,7 @@ def _normalize_candidate(place: dict[str, Any], *, source_lat: float, source_lon
         price_level = price_map.get(str(price_raw))
 
     photo_ref, photo_attrs = _parse_photos(place)
+    hours_meta = _parse_opening_hours_metadata(place)
     return PlaceCandidate(
         place_id=place_id,
         name=name,
@@ -322,7 +470,7 @@ def _normalize_candidate(place: dict[str, Any], *, source_lat: float, source_lon
         user_ratings_total=user_count,
         price_level=price_level,
         types=types,
-        opening_hours=_parse_opening_hours(place),
+        opening_hours=hours_meta.get("opening_hours"),
         business_status=_parse_business_status(place),
         distance_m=distance_m,
         source="google",
@@ -332,6 +480,12 @@ def _normalize_candidate(place: dict[str, Any], *, source_lat: float, source_lon
         price_range=_PRICE_RANGE_LABELS.get(price_level) if price_level is not None else None,
         photo_reference=photo_ref,
         photo_attributions=photo_attrs,
+        extra={
+            "opening_hours_source": hours_meta.get("opening_hours_source"),
+            "opening_periods": hours_meta.get("opening_periods") or [],
+            "special_days": hours_meta.get("special_days") or [],
+            "utc_offset_minutes": hours_meta.get("utc_offset_minutes"),
+        },
     )
 
 
@@ -946,6 +1100,7 @@ class GooglePlacesProvider(PlaceProvider):
             price_level = price_map.get(str(price_raw)) if price_raw else None
 
             photo_ref, photo_attrs = _parse_photos(data)
+            hours_meta = _parse_opening_hours_metadata(data)
             result = PlaceDetails(
                 place_id=place_id,
                 name=name,
@@ -956,7 +1111,7 @@ class GooglePlacesProvider(PlaceProvider):
                 user_ratings_total=int(data["userRatingCount"]) if data.get("userRatingCount") else None,
                 price_level=price_level,
                 types=types,
-                opening_hours=_parse_opening_hours(data),
+                opening_hours=hours_meta.get("opening_hours"),
                 business_status=_parse_business_status(data),
                 website=data.get("websiteUri"),
                 google_maps_url=data.get("googleMapsUri"),
@@ -965,6 +1120,12 @@ class GooglePlacesProvider(PlaceProvider):
                 photo_reference=photo_ref,
                 photo_attributions=photo_attrs,
                 source="google",
+                extra={
+                    "opening_hours_source": hours_meta.get("opening_hours_source"),
+                    "opening_periods": hours_meta.get("opening_periods") or [],
+                    "special_days": hours_meta.get("special_days") or [],
+                    "utc_offset_minutes": hours_meta.get("utc_offset_minutes"),
+                },
             )
             logger.info(
                 "provider=google operation=get_place_details place_id=%s name=%r latency_ms=%d",

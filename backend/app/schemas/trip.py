@@ -104,6 +104,11 @@ class Activity(BaseModel):
     duration_minutes: int | None = None
     travel_time_minutes: int | None = None
     travel_mode: str | None = None      # walk|drive|transit
+    arrival_time: str | None = None
+    departure_time: str | None = None
+    opening_hours: str | None = None
+    availability_status: str | None = None  # Confirmed Open | Confirmed Closed | Availability Unknown | Hours Unavailable | Temporarily Closed
+    availability_note: str | None = None
     booking_required: bool = False
     weather_suitability: str | None = None  # good|fair|poor
     liked: bool | None = None

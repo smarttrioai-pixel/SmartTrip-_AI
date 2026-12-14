@@ -35,6 +35,8 @@ from __future__ import annotations
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.cognitive.live_context import (
     CognitiveContext,
@@ -47,8 +49,69 @@ from app.integrations.weather_service import WeatherService
 
 logger = logging.getLogger(__name__)
 
-# IST offset
-_IST = timezone(timedelta(hours=5, minutes=30))
+# IST timezone (Asia/Kolkata)
+INDIA_TIMEZONE_NAME = "Asia/Kolkata"
+try:
+    INDIA_TZ = ZoneInfo(INDIA_TIMEZONE_NAME)
+except Exception:  # pragma: no cover - fallback on minimal tzdata systems
+    INDIA_TZ = timezone(timedelta(hours=5, minutes=30))
+_IST = INDIA_TZ
+
+# Explicit availability confidence statuses (never equate verified identity with open status)
+AVAILABILITY_CONFIRMED_OPEN = "Confirmed Open"
+AVAILABILITY_CONFIRMED_CLOSED = "Confirmed Closed"
+AVAILABILITY_UNKNOWN = "Availability Unknown"
+AVAILABILITY_HOURS_UNAVAILABLE = "Hours Unavailable"
+AVAILABILITY_TEMPORARILY_CLOSED = "Temporarily Closed"
+
+_INDIAN_DEST_HINTS = (
+    "india", "visakhapatnam", "vizag", "hyderabad", "tirupati", "bengaluru",
+    "bangalore", "chennai", "mumbai", "delhi", "new delhi", "kolkata", "pune",
+    "jaipur", "goa", "kochi", "varanasi", "agra", "udaipur", "mysuru", "mysore",
+    "vijayawada", "madurai", "coimbatore", "bhubaneswar", "araku", "amritsar",
+)
+
+
+def get_destination_timezone_name(
+    destination: str | None = None,
+    *,
+    lat: float | None = None,
+    lon: float | None = None,
+    utc_offset_minutes: int | None = None,
+) -> str:
+    """Resolve destination IANA timezone, defaulting Indian locations to Asia/Kolkata."""
+    if utc_offset_minutes == 330:
+        return INDIA_TIMEZONE_NAME
+    if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+        if 6.0 <= float(lat) <= 38.0 and 68.0 <= float(lon) <= 98.0:
+            return INDIA_TIMEZONE_NAME
+    if destination:
+        low = destination.lower()
+        if any(h in low for h in _INDIAN_DEST_HINTS):
+            return INDIA_TIMEZONE_NAME
+    return "UTC"
+
+
+def convert_to_destination_datetime(
+    dt: datetime,
+    *,
+    destination: str | None = None,
+    lat: float | None = None,
+    lon: float | None = None,
+    utc_offset_minutes: int | None = None,
+    timezone_name: str | None = None,
+) -> datetime:
+    """Convert an aware or UTC naive datetime into the destination local timezone."""
+    tz_name = timezone_name or get_destination_timezone_name(
+        destination, lat=lat, lon=lon, utc_offset_minutes=utc_offset_minutes
+    )
+    aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    try:
+        return aware.astimezone(ZoneInfo(tz_name))
+    except Exception:
+        if utc_offset_minutes is not None:
+            return aware.astimezone(timezone(timedelta(minutes=int(utc_offset_minutes))))
+        return aware.astimezone(_IST if tz_name == INDIA_TIMEZONE_NAME else timezone.utc)
 
 # Categories considered "outdoor" — weather affects these
 _OUTDOOR_CATEGORIES = frozenset({
@@ -237,81 +300,359 @@ _FULL_WEEKDAY_MAP: dict[str, int] = {
 }
 
 
+_TIME_PAIR_RE = re.compile(
+    r"(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:-|–|—|\bto\b)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)",
+    re.IGNORECASE,
+)
+
+
+def _extract_time_intervals(rhs: str) -> list[tuple[float, float]]:
+    """
+    Extract ALL (open_hour, close_hour) intervals from a daily hours string.
+    Handles split sessions, 4-session temple timings, 24h strings, inherited AM/PM
+    (e.g. '2:00 - 5:00 PM'), and midnight-crossing intervals (close <= open -> close + 24).
+    """
+    if not rhs or not rhs.strip():
+        return []
+    low = rhs.lower().strip()
+    if "open 24 hours" in low or "24 hours" in low or "24/7" in low:
+        return [(0.0, 24.0)]
+
+    intervals: list[tuple[float, float]] = []
+    # Split on commas or '/' between intervals, also finditer catches space/comma separated pairs
+    for m in _TIME_PAIR_RE.finditer(rhs):
+        raw_s = m.group(1).strip()
+        raw_e = m.group(2).strip()
+        o_hr = _parse_hhmm(raw_s)
+        c_hr = _parse_hhmm(raw_e)
+        if o_hr is None or c_hr is None:
+            continue
+        s_has_meridiem = bool(re.search(r"(am|pm)", raw_s, re.IGNORECASE))
+        e_has_pm = bool(re.search(r"pm", raw_e, re.IGNORECASE))
+        # Handle Google shortened range e.g. "2:00 - 5:00 PM" -> 14:00 - 17:00
+        if not s_has_meridiem and e_has_pm and o_hr < 12.0:
+            if (o_hr + 12.0) < c_hr and o_hr < 12.0:
+                # Avoid turning "9:00 - 5:00 PM" into 9 PM - 5 PM (9+12=21 > 17),
+                # while converting "2:00 - 5:00 PM" -> 14:00 - 17:00
+                o_hr += 12.0
+        eff_c = c_hr if c_hr > o_hr else (c_hr + 24.0)
+        intervals.append((round(o_hr, 4), round(eff_c, 4)))
+
+    # Sort & merge overlapping intervals
+    if not intervals:
+        return []
+    intervals.sort(key=lambda x: x[0])
+    merged: list[tuple[float, float]] = [intervals[0]]
+    for s, e in intervals[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + 1e-4:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _format_interval_list_12h(intervals: list[tuple[float, float]]) -> str:
+    parts: list[str] = []
+    for o_hr, c_hr in intervals:
+        if o_hr <= 0.01 and c_hr >= 23.99:
+            parts.append("Open 24 hours")
+        else:
+            parts.append(f"{_format_hour_12h(o_hr)}-{_format_hour_12h(c_hr)}")
+    return ", ".join(parts)
+
+
+def parse_open_intervals_for_date(
+    raw_hours: str | None,
+    travel_date: date,
+    *,
+    special_days: list[dict[str, Any]] | None = None,
+    opening_periods: list[dict[str, Any]] | None = None,
+    business_status: str | None = None,
+    check_prev_day_overnight: bool = True,
+) -> dict[str, Any]:
+    """
+    Parse ALL open intervals for `travel_date` across:
+      - business_status (CLOSED_PERMANENTLY / CLOSED_TEMPORARILY)
+      - date-specific special_days overrides / inline YYYY-MM-DD holiday closures
+      - Google weekdayDescriptions (including multiple daily sessions & overnight)
+      - OSM hours strings ('Mo-Su 09:00-12:00,14:00-21:00', 'Mo closed', 'Tu-Su ...')
+      - Google structured opening_periods fallback
+    Never fabricates hours when unavailable.
+    """
+    bstat = str(business_status or "").upper().strip()
+    if bstat == "CLOSED_PERMANENTLY":
+        return {
+            "intervals": [],
+            "closed_all_day": True,
+            "availability_status": AVAILABILITY_CONFIRMED_CLOSED,
+            "reason": "Venue permanently closed per provider business status",
+            "formatted_windows": "Closed permanently",
+        }
+    if bstat == "CLOSED_TEMPORARILY":
+        return {
+            "intervals": [],
+            "closed_all_day": True,
+            "availability_status": AVAILABILITY_TEMPORARILY_CLOSED,
+            "reason": "Venue temporarily closed per provider business status",
+            "formatted_windows": "Temporarily closed",
+        }
+
+    # 1. Explicit structured specialDays override for travel_date
+    date_iso = travel_date.isoformat()
+    if special_days:
+        for sd in special_days:
+            if not isinstance(sd, dict) or str(sd.get("date") or "") != date_iso:
+                continue
+            if sd.get("closed"):
+                return {
+                    "intervals": [],
+                    "closed_all_day": True,
+                    "availability_status": AVAILABILITY_CONFIRMED_CLOSED,
+                    "reason": f"Date-specific holiday/special closure on {date_iso}",
+                    "formatted_windows": f"Closed ({date_iso})",
+                }
+            ivs_raw = sd.get("open_intervals") or []
+            parsed_sd = [
+                (float(x[0]), float(x[1]))
+                for x in ivs_raw
+                if isinstance(x, (list, tuple)) and len(x) == 2
+            ]
+            if parsed_sd:
+                parsed_sd.sort(key=lambda x: x[0])
+                return {
+                    "intervals": parsed_sd,
+                    "closed_all_day": False,
+                    "availability_status": AVAILABILITY_CONFIRMED_OPEN,
+                    "reason": f"Special hours on {date_iso}",
+                    "formatted_windows": _format_interval_list_12h(parsed_sd),
+                }
+
+    intervals: list[tuple[float, float]] = []
+    closed_flag: bool | None = None
+    reason = "Opening hours unavailable"
+
+    if raw_hours and raw_hours.strip():
+        norm = raw_hours.replace("–", "-").replace("—", "-").replace("\u202f", " ").replace("\u2009", " ").replace("\u00a0", " ")
+        weekday = travel_date.weekday()
+        segments = [s.strip() for s in re.split(r"[;\n|]+", norm) if s.strip()]
+        saw_day_scoped_rule = False
+        day_matched = False
+
+        # Inline date override e.g. "2026-12-25: Closed" or "2026-12-25: 10:00 AM - 2:00 PM"
+        for seg in segments:
+            dm = re.match(r"^(?:closed\s+on\s+)?(\d{4}-\d{2}-\d{2})\s*(?::|\s)\s*(.+)$", seg.strip(), re.IGNORECASE)
+            if dm and dm.group(1) == date_iso:
+                rhs_d = dm.group(2).strip().lower()
+                if "closed" in rhs_d:
+                    return {
+                        "intervals": [],
+                        "closed_all_day": True,
+                        "availability_status": AVAILABILITY_CONFIRMED_CLOSED,
+                        "reason": f"Date-specific closure on {date_iso}",
+                        "formatted_windows": f"Closed ({date_iso})",
+                    }
+                d_ivs = _extract_time_intervals(dm.group(2).strip())
+                if d_ivs:
+                    return {
+                        "intervals": d_ivs,
+                        "closed_all_day": False,
+                        "availability_status": AVAILABILITY_CONFIRMED_OPEN,
+                        "reason": f"Date-specific hours on {date_iso}",
+                        "formatted_windows": _format_interval_list_12h(d_ivs),
+                    }
+
+        for seg in segments:
+            low = seg.lower()
+            if re.match(r"^\d{4}-\d{2}-\d{2}\b", low):
+                continue
+
+            if low in ("24/7", "open 24 hours", "24 hours"):
+                intervals = [(0.0, 24.0)]
+                closed_flag = False
+                day_matched = True
+                break
+
+            # Google weekday format: "Monday: 12:00 PM - 4:00 PM, 7:00 PM - 11:00 PM" or "Tuesday: Closed"
+            gm = re.match(r"^(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s*:\s*(.+)$", seg, re.IGNORECASE)
+            if gm:
+                saw_day_scoped_rule = True
+                d_idx = _FULL_WEEKDAY_MAP.get(gm.group(1).lower())
+                if d_idx != weekday:
+                    continue
+                day_matched = True
+                rhs = gm.group(2).strip()
+                rhs_low = rhs.lower()
+                if "closed" in rhs_low:
+                    closed_flag = True
+                    intervals = []
+                    reason = f"Venue closed on {travel_date.strftime('%A')}"
+                    break
+                ext = _extract_time_intervals(rhs)
+                if ext:
+                    intervals.extend(ext)
+                    closed_flag = False
+                continue
+
+            # OSM format: "Mo closed" or "Mo-Fr 09:00-16:30, 18:00-21:00"
+            if "closed" in low:
+                day_part = re.sub(r"\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}", "", seg)
+                day_part = re.sub(r"closed", "", day_part, flags=re.IGNORECASE).strip()
+                if day_part:
+                    saw_day_scoped_rule = True
+                if not day_part or _day_matches(day_part, weekday):
+                    closed_flag = True
+                    intervals = []
+                    day_matched = True
+                    reason = f"Venue closed on {travel_date.strftime('%A')}"
+                    break
+                continue
+
+            om = re.match(
+                r"^((?:[A-Z][a-z](?:\s*[-,]\s*[A-Z][a-z])*)\s+)?(.+)$",
+                seg,
+            )
+            if om:
+                day_spec = (om.group(1) or "").strip()
+                rhs_osm = om.group(2).strip()
+                ext = _extract_time_intervals(rhs_osm)
+                if ext:
+                    if day_spec:
+                        saw_day_scoped_rule = True
+                        if not _day_matches(day_spec, weekday):
+                            continue
+                    day_matched = True
+                    intervals.extend(ext)
+                    closed_flag = False
+
+        if closed_flag is None and not intervals and saw_day_scoped_rule and not day_matched:
+            closed_flag = True
+            reason = f"Venue closed on {travel_date.strftime('%A')}"
+
+    # Fallback to Google structured periods if weekdayDescriptions was missing/unparsed
+    if not intervals and closed_flag is None and opening_periods:
+        wd = travel_date.weekday()
+        wd_periods = [
+            (float(p["open_hour"]), float(p["close_hour"]))
+            for p in opening_periods
+            if isinstance(p, dict) and p.get("weekday") == wd
+        ]
+        if wd_periods:
+            intervals = wd_periods
+            closed_flag = False
+        elif any(isinstance(p, dict) and "weekday" in p for p in opening_periods):
+            closed_flag = True
+            reason = f"Venue closed on {travel_date.strftime('%A')}"
+
+    # Merge any overnight spillover from previous weekday (e.g. yesterday 22:00-02:00 -> today 00:00-02:00)
+    if check_prev_day_overnight and (raw_hours or opening_periods):
+        prev_info = parse_open_intervals_for_date(
+            raw_hours,
+            travel_date - timedelta(days=1),
+            special_days=special_days,
+            opening_periods=opening_periods,
+            business_status=business_status,
+            check_prev_day_overnight=False,
+        )
+        for p_o, p_c in prev_info.get("intervals") or []:
+            if p_c > 24.0:
+                spill_end = min(24.0, round(p_c - 24.0, 4))
+                if spill_end > 0.05:
+                    intervals.insert(0, (0.0, spill_end))
+                    if closed_flag is True:
+                        closed_flag = False
+
+    if intervals:
+        intervals.sort(key=lambda x: x[0])
+        merged: list[tuple[float, float]] = [intervals[0]]
+        for s, e in intervals[1:]:
+            ps, pe = merged[-1]
+            if s <= pe + 1e-4:
+                merged[-1] = (ps, max(pe, e))
+            else:
+                merged.append((s, e))
+        return {
+            "intervals": merged,
+            "closed_all_day": False,
+            "availability_status": AVAILABILITY_CONFIRMED_OPEN,
+            "reason": f"Open windows parsed for {travel_date.strftime('%A')}",
+            "formatted_windows": _format_interval_list_12h(merged),
+        }
+
+    if closed_flag is True:
+        return {
+            "intervals": [],
+            "closed_all_day": True,
+            "availability_status": AVAILABILITY_CONFIRMED_CLOSED,
+            "reason": reason,
+            "formatted_windows": f"Closed on {travel_date.strftime('%A')}",
+        }
+
+    if not raw_hours or not str(raw_hours).strip():
+        return {
+            "intervals": [],
+            "closed_all_day": None,
+            "availability_status": AVAILABILITY_HOURS_UNAVAILABLE,
+            "reason": "Opening hours unavailable from provider",
+            "formatted_windows": "Hours unavailable",
+        }
+
+    return {
+        "intervals": [],
+        "closed_all_day": None,
+        "availability_status": AVAILABILITY_UNKNOWN,
+        "reason": "Could not parse opening hours format",
+        "formatted_windows": "Availability unknown",
+    }
+
+
 def parse_hours_window_for_date(
     raw_hours: str | None,
     travel_date: date,
 ) -> tuple[float | None, float | None, bool | None]:
     """
-    Parse both OSM strings ('Mo-Su 09:00-16:30') and Google Places weekday strings
-    ('Monday: 9:00 AM – 4:30 PM', 'Closed', 'Open 24 hours') for `travel_date`.
-
-    Returns (open_hour, close_hour, explicit_closed_flag).
-    `explicit_closed_flag` is True if closed all day on `travel_date`, False if open window found, None if unknown.
+    Backward-compatible helper returning the primary (open_hour, close_hour, explicit_closed_flag)
+    on `travel_date`. Multi-session callers should use `parse_open_intervals_for_date()`.
     """
-    if not raw_hours or not raw_hours.strip():
-        return None, None, None
-
-    norm = raw_hours.replace("–", "-").replace("—", "-").replace("\u202f", " ").replace("\u00a0", " ")
-    weekday = travel_date.weekday()
-    segments = [s.strip() for s in re.split(r"[;\n|]+", norm) if s.strip()]
-    saw_day_scoped_rule = False
-
-    for seg in segments:
-        low = seg.lower()
-        if "24 hours" in low or "24/7" in low:
-            return 0.0, 24.0, False
-
-        # Google format: "Monday: 9:00 AM - 4:30 PM" or "Tuesday: Closed"
-        gm = re.match(r"^(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s*:\s*(.+)$", low)
-        if gm:
-            saw_day_scoped_rule = True
-            d_idx = _FULL_WEEKDAY_MAP.get(gm.group(1))
-            if d_idx != weekday:
-                continue
-            rhs = gm.group(2).strip()
-            if "closed" in rhs:
-                return None, None, True
-            if "open 24 hours" in rhs:
-                return 0.0, 24.0, False
-            tm = re.search(
-                r"(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*-\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)",
-                rhs,
-            )
-            if tm:
-                o_hr = _parse_hhmm(tm.group(1))
-                c_hr = _parse_hhmm(tm.group(2))
-                if o_hr is not None and c_hr is not None:
-                    return o_hr, c_hr, False
-
-        # OSM format: "Mo-Su 09:00-16:30" or "Mo closed" or "09:00-18:00"
-        if "closed" in low:
-            day_part = re.sub(r"\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}", "", seg)
-            day_part = re.sub(r"closed", "", day_part, flags=re.IGNORECASE).strip()
-            if day_part:
-                saw_day_scoped_rule = True
-            if not day_part or _day_matches(day_part, weekday):
-                return None, None, True
-            continue
-
-        om = re.match(
-            r"^((?:[A-Z][a-z][-,A-Za-z]*)\s+)?(\d{1,2}:\d{2}(?:\s*[AaPp][Mm])?)\s*-\s*(\d{1,2}:\d{2}(?:\s*[AaPp][Mm])?)\s*$",
-            seg,
-        )
-        if om:
-            day_spec = (om.group(1) or "").strip()
-            if day_spec:
-                saw_day_scoped_rule = True
-            if day_spec and not _day_matches(day_spec, weekday):
-                continue
-            o_hr = _parse_hhmm(om.group(2))
-            c_hr = _parse_hhmm(om.group(3))
-            if o_hr is not None and c_hr is not None:
-                return o_hr, c_hr, False
-
-    if saw_day_scoped_rule:
-        # Day-specific rules existed for other weekdays (e.g. Tu-Su), none matched today
+    parsed = parse_open_intervals_for_date(raw_hours, travel_date)
+    if parsed["closed_all_day"] is True:
         return None, None, True
+    ivs = parsed["intervals"]
+    if ivs:
+        o_hr, c_hr = ivs[0]
+        return o_hr, (c_hr - 24.0 if c_hr > 24.0 else c_hr), False
     return None, None, None
+
+
+def _pick_best_slot_across_intervals(
+    intervals: list[tuple[float, float]],
+    dur_hr: float,
+    *,
+    preferred_window: tuple[float, float] | None = None,
+    earliest_after: float | None = None,
+) -> float | None:
+    """Return the earliest valid start_hr fitting `dur_hr` inside any open interval."""
+    candidates: list[float] = []
+    for o_hr, c_hr in intervals:
+        if c_hr - o_hr + 1e-4 < dur_hr:
+            continue
+        start = o_hr
+        if preferred_window is not None:
+            pw_s, pw_e = preferred_window
+            if c_hr >= pw_s + dur_hr - 1e-4 and o_hr <= pw_e - dur_hr + 1e-4:
+                start = max(o_hr, pw_s)
+        if earliest_after is not None:
+            start = max(start, earliest_after)
+        if start + dur_hr <= c_hr + 1e-4:
+            candidates.append(start)
+    if not candidates:
+        return None
+    if preferred_window is not None:
+        pw_s, pw_e = preferred_window
+        in_pref = [s for s in candidates if pw_s - 1e-4 <= s <= pw_e + 1e-4]
+        if in_pref:
+            return min(in_pref)
+    return min(candidates)
 
 
 def evaluate_visit_window(
@@ -319,75 +660,137 @@ def evaluate_visit_window(
     travel_date: date,
     start_time_str: str,
     visit_duration_minutes: int = 75,
+    *,
+    business_status: str | None = None,
+    special_days: list[dict[str, Any]] | None = None,
+    opening_periods: list[dict[str, Any]] | None = None,
+    preferred_window: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """
-    Validate BOTH arrival time AND departure time (start + duration <= close).
-    Handles e.g. Kambalakonda Wildlife Sanctuary scheduled at 4:00 PM with a 4:30 PM close.
+    Validate BOTH arrival time AND departure time (arrival + duration <= close)
+    across ALL open intervals for `travel_date`.
+    Handles split restaurant hours (12-4 PM, 7-11 PM), multi-session temples,
+    overnight intervals, specialDays holiday closures, and businessStatus.
     """
-    open_hr, close_hr, closed_all_day = parse_hours_window_for_date(raw_hours, travel_date)
-    if closed_all_day is True:
+    parsed = parse_open_intervals_for_date(
+        raw_hours,
+        travel_date,
+        special_days=special_days,
+        opening_periods=opening_periods,
+        business_status=business_status,
+    )
+    intervals: list[tuple[float, float]] = parsed["intervals"]
+    if parsed["closed_all_day"] is True:
         return {
             "status": "closed",
-            "reason": f"Venue closed on {travel_date.strftime('%A')}",
+            "availability_status": parsed["availability_status"],
+            "reason": parsed["reason"],
             "open_hour": None,
             "close_hour": None,
+            "open_intervals": [],
+            "available_windows_str": parsed["formatted_windows"],
             "suggested_time": None,
+            "arrival_hour": None,
+            "departure_hour": None,
         }
-    if open_hr is None or close_hr is None:
+    if not intervals:
         return {
             "status": "unknown",
-            "reason": "Opening hours unavailable",
+            "availability_status": parsed["availability_status"],
+            "reason": parsed["reason"],
             "open_hour": None,
             "close_hour": None,
+            "open_intervals": [],
+            "available_windows_str": parsed["formatted_windows"],
             "suggested_time": None,
+            "arrival_hour": None,
+            "departure_hour": None,
         }
 
     start_hr = _parse_hhmm(start_time_str)
     if start_hr is None:
+        o0, c0 = intervals[0]
         return {
             "status": "unknown",
+            "availability_status": AVAILABILITY_UNKNOWN,
             "reason": "Unparseable scheduled start time",
-            "open_hour": open_hr,
-            "close_hour": close_hr,
+            "open_hour": o0,
+            "close_hour": c0 if c0 <= 24.0 else c0 - 24.0,
+            "open_intervals": intervals,
+            "available_windows_str": parsed["formatted_windows"],
             "suggested_time": None,
+            "arrival_hour": None,
+            "departure_hour": None,
         }
 
-    eff_close = close_hr if close_hr >= open_hr else close_hr + 24.0
-    dur_hr = max(0.5, float(visit_duration_minutes) / 60.0)
+    dur_hr = max(0.25, float(visit_duration_minutes) / 60.0)
     end_hr = start_hr + dur_hr
 
-    if start_hr < open_hr or start_hr >= eff_close:
-        sug_hr = max(open_hr + 0.25, 9.5 if open_hr <= 9.5 else open_hr)
-        return {
-            "status": "closed",
-            "reason": f"Scheduled arrival {start_time_str} is outside open window ({open_hr:.2f}-{close_hr:.2f})",
-            "open_hour": open_hr,
-            "close_hour": close_hr,
-            "suggested_time": _format_hour_12h(sug_hr) if sug_hr + dur_hr <= eff_close else None,
-        }
+    # Check every open interval (exact fit: arrival >= open AND departure <= close)
+    for o_hr, c_hr in intervals:
+        eff_start = start_hr
+        eff_end = end_hr
+        if eff_start < 6.0 and o_hr >= 12.0 and c_hr > 24.0:
+            eff_start += 24.0
+            eff_end += 24.0
+        if eff_start >= o_hr - 1e-4 and eff_end <= c_hr + 1e-4 and eff_end > eff_start:
+            disp_c = c_hr if c_hr <= 24.0 else c_hr - 24.0
+            return {
+                "status": "open",
+                "availability_status": AVAILABILITY_CONFIRMED_OPEN,
+                "reason": (
+                    f"Confirmed open ({parsed['formatted_windows']}); "
+                    f"scheduled {_format_hour_12h(start_hr)}-{_format_hour_12h(end_hr)}"
+                ),
+                "open_hour": o_hr,
+                "close_hour": disp_c,
+                "open_intervals": intervals,
+                "available_windows_str": parsed["formatted_windows"],
+                "suggested_time": None,
+                "arrival_hour": round(start_hr, 4),
+                "departure_hour": round(end_hr, 4),
+            }
 
-    # Check if full visit leaves < 20 min before close or overflows closing time
-    if end_hr > eff_close + 0.01 or (eff_close - start_hr) < 0.75:
-        sug_hr = max(open_hr, min(10.0, eff_close - dur_hr - 0.5))
-        if sug_hr + dur_hr > eff_close:
-            sug_hr = max(open_hr, eff_close - dur_hr - 0.25)
-        return {
-            "status": "exceeds_closing",
-            "reason": (
-                f"Scheduled {start_time_str} ({int(visit_duration_minutes)} min) extends past "
-                f"closing time ({_format_hour_12h(close_hr)})"
-            ),
-            "open_hour": open_hr,
-            "close_hour": close_hr,
-            "suggested_time": _format_hour_12h(sug_hr) if sug_hr >= open_hr and sug_hr + dur_hr <= eff_close else None,
-        }
+    # Check if arrival fell inside an interval, but visit overflowed its closing time
+    for o_hr, c_hr in intervals:
+        if start_hr >= o_hr - 1e-4 and start_hr < c_hr - 1e-4:
+            disp_c = c_hr if c_hr <= 24.0 else c_hr - 24.0
+            sug_hr = _pick_best_slot_across_intervals(
+                intervals, dur_hr, preferred_window=preferred_window
+            )
+            return {
+                "status": "exceeds_closing",
+                "availability_status": AVAILABILITY_CONFIRMED_CLOSED,
+                "reason": (
+                    f"Scheduled {start_time_str} ({int(visit_duration_minutes)} min) extends past "
+                    f"closing time ({_format_hour_12h(disp_c)})"
+                ),
+                "open_hour": o_hr,
+                "close_hour": disp_c,
+                "open_intervals": intervals,
+                "available_windows_str": parsed["formatted_windows"],
+                "suggested_time": _format_hour_12h(sug_hr) if sug_hr is not None else None,
+                "arrival_hour": round(start_hr, 4),
+                "departure_hour": round(end_hr, 4),
+            }
 
+    # Otherwise arrival falls outside all open intervals on this date
+    sug_hr = _pick_best_slot_across_intervals(
+        intervals, dur_hr, preferred_window=preferred_window
+    )
+    o0, c0 = intervals[0]
+    disp_c0 = c0 if c0 <= 24.0 else c0 - 24.0
     return {
-        "status": "open",
-        "reason": "Open for full visit duration",
-        "open_hour": open_hr,
-        "close_hour": close_hr,
-        "suggested_time": None,
+        "status": "closed",
+        "availability_status": AVAILABILITY_CONFIRMED_CLOSED,
+        "reason": f"Scheduled arrival {start_time_str} is outside open windows ({parsed['formatted_windows']})",
+        "open_hour": o0,
+        "close_hour": disp_c0,
+        "open_intervals": intervals,
+        "available_windows_str": parsed["formatted_windows"],
+        "suggested_time": _format_hour_12h(sug_hr) if sug_hr is not None else None,
+        "arrival_hour": round(start_hr, 4),
+        "departure_hour": round(end_hr, 4),
     }
 
 
@@ -542,27 +945,49 @@ class LiveContextEngine:
         """
         for result in enrichment_results:
             enrichment = result.get("place_enrichment") or {}
-            place_id = enrichment.get("source_id") or ""
+            place_id = enrichment.get("source_id") or result.get("place_id") or ""
             place_name = enrichment.get("matched_place_name") or result.get("title", "")
-            raw_hours = enrichment.get("opening_hours")
+            raw_hours = enrichment.get("opening_hours") or result.get("opening_hours")
+            business_status = enrichment.get("business_status") or result.get("business_status")
+            special_days = enrichment.get("special_days") or result.get("special_days")
+            opening_periods = enrichment.get("opening_periods") or result.get("opening_periods")
 
             if not place_id:
                 continue
 
             weekday_idx = travel_date.weekday()
             weekday_abbr = _WEEKDAY_ABBR.get(weekday_idx, "Mo")
+            act_time = str(result.get("arrival_time") or result.get("time") or activity_time_str)
+            cat = str(result.get("category") or "").lower()
+            dur_min = int(
+                result.get("preferred_duration_minutes")
+                or result.get("duration_minutes")
+                or (45 if cat == "meal" else 75)
+            )
 
-            if raw_hours:
-                dur_min = int(activity.get("preferred_duration_minutes") or activity.get("duration_minutes") or 75) if "activity" in locals() else 75
-                status = _parse_osm_hours(raw_hours, travel_date, activity_time_str)
-                if status == "unknown":
-                    win = evaluate_visit_window(raw_hours, travel_date, activity_time_str, visit_duration_minutes=dur_min)
-                    if win["status"] in ("closed", "exceeds_closing"):
-                        status = "closed"
-                    elif win["status"] == "open":
-                        status = "open"
-                is_open = {"open": True, "closed": False}.get(status)
-                source = "geoapify"
+            win = evaluate_visit_window(
+                raw_hours,
+                travel_date,
+                act_time,
+                visit_duration_minutes=dur_min,
+                business_status=business_status,
+                special_days=special_days,
+                opening_periods=opening_periods,
+            )
+            w_status = win.get("status")
+            avail_status = str(win.get("availability_status") or AVAILABILITY_HOURS_UNAVAILABLE)
+
+            if raw_hours or special_days or opening_periods or str(business_status or "").upper() in ("CLOSED_TEMPORARILY", "CLOSED_PERMANENTLY"):
+                if w_status in ("closed", "exceeds_closing"):
+                    status = "closed"
+                    is_open = False
+                elif w_status == "open":
+                    status = "open"
+                    is_open = True
+                else:
+                    status = "unknown"
+                    is_open = None
+                source = str(enrichment.get("source") or enrichment.get("provider_used") or "google")
                 live.available_sources = list(
                     set(live.available_sources) | {"opening_hours"}
                 )
@@ -570,6 +995,11 @@ class LiveContextEngine:
                 status = "unknown"
                 is_open = None
                 source = "unavailable"
+                avail_status = (
+                    AVAILABILITY_TEMPORARILY_CLOSED
+                    if str(business_status or "").upper() == "CLOSED_TEMPORARILY"
+                    else AVAILABILITY_HOURS_UNAVAILABLE
+                )
 
             snap = OpeningHoursSnapshot(
                 place_id=place_id,
@@ -580,6 +1010,8 @@ class LiveContextEngine:
                 checked_date=travel_date,
                 checked_weekday=weekday_abbr,
                 source=source,
+                availability_status=avail_status,
+                open_intervals=list(win.get("open_intervals") or []),
             )
             live.opening_hours[place_id] = snap
 
@@ -620,36 +1052,61 @@ class LiveContextEngine:
                 decision: CognitiveDecision | None = None
 
                 # --------------------------------------------------------
-                # Check 1: Opening hours (reject if confirmed closed)
+                # Check 1: Opening hours (reject only if confirmed closed)
                 # --------------------------------------------------------
-                if place_id and place_id in live.opening_hours:
-                    oh = live.opening_hours[place_id]
-                    dur_min = int(activity.get("preferred_duration_minutes") or activity.get("duration_minutes") or (45 if category == "meal" else 75))
+                enr_act = activity.get("place_enrichment") or {}
+                raw_h_act = enr_act.get("opening_hours") or activity.get("opening_hours")
+                bstat_act = enr_act.get("business_status") or activity.get("business_status")
+                sdays_act = enr_act.get("special_days") or activity.get("special_days")
+                periods_act = enr_act.get("opening_periods") or activity.get("opening_periods")
+
+                if (place_id and place_id in live.opening_hours) or raw_h_act or sdays_act or periods_act or bstat_act:
+                    oh = live.opening_hours.get(place_id)
+                    dur_min = int(
+                        activity.get("preferred_duration_minutes")
+                        or activity.get("duration_minutes")
+                        or (45 if category == "meal" else 75)
+                    )
+                    effective_raw = (oh.raw_hours if oh else None) or raw_h_act
                     win_check = evaluate_visit_window(
-                        oh.raw_hours, activity_date, time_str, visit_duration_minutes=dur_min
-                    ) if oh.raw_hours else {"status": oh.status}
-                    if oh.status == "closed" or win_check["status"] in ("closed", "exceeds_closing"):
+                        effective_raw,
+                        activity_date,
+                        str(activity.get("arrival_time") or time_str),
+                        visit_duration_minutes=dur_min,
+                        business_status=bstat_act,
+                        special_days=sdays_act,
+                        opening_periods=periods_act,
+                    )
+                    if (
+                        win_check["status"] in ("closed", "exceeds_closing")
+                        or (oh is not None and oh.status == "closed" and win_check["status"] == "unknown")
+                    ):
                         is_partial_overflow = win_check.get("status") == "exceeds_closing"
                         decision = CognitiveDecision(
                             place=title,
-                            decision="reschedule" if (is_partial_overflow and win_check.get("suggested_time")) else "reject",
+                            decision="reschedule" if (is_partial_overflow or win_check.get("suggested_time")) and win_check.get("suggested_time") else "reject",
                             suggested_time=win_check.get("suggested_time"),
                             reason=win_check.get("reason") or (
                                 f"Confirmed closed on {activity_date.strftime('%A')} "
-                                f"({oh.checked_weekday}) per verified opening hours"
+                                f"({oh.checked_weekday if oh else activity_date.strftime('%a')}) per verified opening hours"
                             ),
                             evidence={
                                 "opening_status": win_check.get("status") or "closed",
-                                "raw_hours": oh.raw_hours,
+                                "availability_status": win_check.get("availability_status") or AVAILABILITY_CONFIRMED_CLOSED,
+                                "raw_hours": effective_raw,
                                 "checked_date": activity_date.isoformat(),
-                                "source": oh.source or "google",
+                                "source": (oh.source if oh else None) or enr_act.get("source") or "google",
                             },
                             confidence=1.0,
                         )
                         logger.info(
-                            "SCIF_DECISION place=%r decision=reject "
-                            "reason=closed_hours date=%s source=geoapify",
-                            title, activity_date.isoformat(),
+                            "SCIF_DECISION place=%r decision=%s "
+                            "reason=%s date=%s source=%s",
+                            title,
+                            decision.decision,
+                            decision.reason,
+                            activity_date.isoformat(),
+                            decision.evidence.get("source"),
                         )
 
                 # --------------------------------------------------------

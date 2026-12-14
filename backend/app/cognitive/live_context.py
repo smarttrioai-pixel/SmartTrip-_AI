@@ -88,21 +88,26 @@ class WeatherSnapshot:
 @dataclass
 class OpeningHoursSnapshot:
     """
-    Opening hours for a verified Geoapify place.
+    Opening hours for a verified place.
 
-    source: "geoapify" | "unavailable"
+    source: "google" | "geoapify" | "unavailable"
     status: "open" | "closed" | "unknown"
-        "unknown" means opening_hours data was not available in Geoapify —
+        "unknown" means opening_hours data was not available —
         the system does NOT assume open when unknown.
+    availability_status:
+        "Confirmed Open" | "Confirmed Closed" | "Availability Unknown"
+        | "Hours Unavailable" | "Temporarily Closed"
     """
     place_id: str
     place_name: str
-    raw_hours: str | None           # e.g. "Mo-Fr 10:00-18:00; Sa 10:00-14:00"
+    raw_hours: str | None           # e.g. "Monday: 12:00 PM - 4:00 PM, 7:00 PM - 11:00 PM"
     status: str                     # "open" | "closed" | "unknown"
     is_open: bool | None            # None when status="unknown"
     checked_date: date | None
     checked_weekday: str | None     # "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"
-    source: str                     # "geoapify" | "unavailable"
+    source: str                     # "google" | "geoapify" | "unavailable"
+    availability_status: str = "Availability Unknown"
+    open_intervals: list[tuple[float, float]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -114,6 +119,10 @@ class OpeningHoursSnapshot:
             "checked_date": self.checked_date.isoformat() if self.checked_date else None,
             "checked_weekday": self.checked_weekday,
             "source": self.source,
+            "availability_status": self.availability_status,
+            "open_intervals": [
+                [round(s, 2), round(e, 2)] for s, e in (self.open_intervals or [])
+            ],
         }
 
 

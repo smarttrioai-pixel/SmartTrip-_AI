@@ -108,6 +108,11 @@ export interface Activity {
   duration_minutes?: number | null;
   travel_time_minutes?: number | null;
   travel_mode?: string | null;
+  arrivalTime?: string | null;
+  departureTime?: string | null;
+  openingHours?: string | null;
+  availabilityStatus?: string | null;
+  availabilityNote?: string | null;
   booking_required?: boolean;
   weather_suitability?: string | null;
   liked?: boolean | null;

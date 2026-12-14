@@ -21,6 +21,7 @@ Enhanced (SCIF orchestrator):
 from __future__ import annotations
 
 import re
+from datetime import timedelta
 from typing import Any
 
 from app.cognitive.live_context import CognitiveContext, CognitivePlanningContext
@@ -569,7 +570,32 @@ class ContextBuilder:
         return selected_attrs, sorted_rests
 
     @staticmethod
-    def _compact_hours_hint(raw_hours: Any) -> str:
+    def _compact_hours_hint(
+        raw_hours: Any,
+        *,
+        target_date: Any = None,
+        special_days: Any = None,
+        opening_periods: Any = None,
+        business_status: Any = None,
+    ) -> str:
+        if target_date is not None:
+            try:
+                from app.cognitive.live_context_engine import parse_open_intervals_for_date
+
+                parsed = parse_open_intervals_for_date(
+                    str(raw_hours) if raw_hours else None,
+                    target_date,
+                    special_days=special_days if isinstance(special_days, list) else None,
+                    opening_periods=opening_periods if isinstance(opening_periods, list) else None,
+                    business_status=str(business_status) if business_status else None,
+                )
+                if parsed.get("closed_all_day") is True:
+                    return f"CLOSED:{parsed.get('availability_status') or 'Closed'}"
+                if parsed.get("intervals"):
+                    return str(parsed.get("formatted_windows") or "")
+                return "hours:unavailable"
+            except Exception:
+                pass
         s = str(raw_hours or "").strip()
         if not s:
             return ""
@@ -577,9 +603,14 @@ class ContextBuilder:
             return "24h"
         if len(s) <= 24:
             return s
-        # Extract first time window like "9:00 AM - 5:30 PM" instead of repeating all 7 days
-        m = re.search(r"(\d{1,2}(?::\d{2})?\s*(?:AM|PM)?\s*[-–]\s*\d{1,2}(?::\d{2})?\s*(?:AM|PM)?)", s, re.I)
-        return m.group(1) if m else ""
+        # Extract ALL time intervals from the first weekday line when no date was given
+        first_line = s.split(";", 1)[0]
+        matches = re.findall(
+            r"\d{1,2}(?::\d{2})?\s*(?:AM|PM)?\s*[-–]\s*\d{1,2}(?::\d{2})?\s*(?:AM|PM)?",
+            first_line,
+            re.I,
+        )
+        return ", ".join(matches) if matches else ""
 
     @classmethod
     def _build_full_scif_section(
@@ -835,16 +866,39 @@ class ContextBuilder:
                 "Never repeat attraction_ids across days. No descriptions or invented places."
             )
 
-        attrs: list[tuple[str, dict[str, Any]]] = list(candidate_aliases.get("attractions") or [])
+        attrs: list[tuple[str, dict[str, Any]]] = [
+            (al, p) for al, p in (candidate_aliases.get("attractions") or [])
+            if str(p.get("business_status") or "").upper() not in ("CLOSED_PERMANENTLY", "CLOSED_TEMPORARILY")
+        ]
         cap = 16 if (compression_level == "minimal" or concise_retry) else (22 if compression_level == "compact" else 28)
-        # Preserve diversity & iconic first (already ranked)
+        # Preserve diversity & iconic first (already ranked), flagging closed trip days
         pool_lines: list[str] = ["=== VERIFIED CANDIDATE PLACES (IDs for attraction_ids) ==="]
+        try:
+            from app.cognitive.live_context_engine import parse_open_intervals_for_date
+        except Exception:
+            parse_open_intervals_for_date = None  # type: ignore[assignment]
         for alias, p in attrs[:cap]:
             tier = str(p.get("tourism_tier") or "major")
             cat = str(p.get("category") or "sights")
             prov = str(p.get("source") or "google")
             exc_tag = f"|EXCURSION~{p.get('distance_from_center_km', 35)}km" if p.get("is_excursion") else ""
-            pool_lines.append(f"{alias}: {p['name']} [{cat}|{tier}|{prov}{exc_tag}]")
+            closed_note = ""
+            if parse_open_intervals_for_date is not None and (p.get("opening_hours") or p.get("special_days")):
+                closed_days: list[str] = []
+                for d_i in range(max(1, min(num_days, 10))):
+                    dt = request.start_date + timedelta(days=d_i)
+                    parsed_d = parse_open_intervals_for_date(
+                        p.get("opening_hours"),
+                        dt,
+                        special_days=p.get("special_days"),
+                        opening_periods=p.get("opening_periods"),
+                        business_status=p.get("business_status"),
+                    )
+                    if parsed_d.get("closed_all_day") is True:
+                        closed_days.append(f"Day{d_i + 1}")
+                if closed_days:
+                    closed_note = f"|closed:{','.join(closed_days)}"
+            pool_lines.append(f"{alias}: {p['name']} [{cat}|{tier}|{prov}{exc_tag}{closed_note}]")
 
         clusters = getattr(planning_context, "geo_clusters", None) or []
         cl_lines: list[str] = []
@@ -942,10 +996,13 @@ class ContextBuilder:
         sys_p = (
             "You are SmartTrip AI's Daily Planner. Output ONLY valid JSON matching "
             "{day_number,title,activities:[{name,category,meal_type,start_time,end_time,description,candidate_id}]}.\n"
-            f"Rules: {scope_rule}Plan Day {day_number} ONLY (up to {max_acts} items total: 3-5 attractions from "
+            f"Rules: {scope_rule}Plan Day {day_number} ({day_date.strftime('%A')} {day_date.isoformat()}) ONLY "
+            f"(up to {max_acts} items total: 3-5 attractions from "
             "VERIFIED CANDIDATE PLACES + 3 DIFFERENT restaurants for breakfast, lunch, dinner category='meal'). "
             "Pick DISTINCT restaurants (never repeat any restaurant within this day or from prior days). "
-            "Respect any closing times noted (finish visit >= 30 mins before closing). "
+            "AVAILABILITY CONSTRAINT: Only schedule attractions and restaurants INSIDE their open windows listed for "
+            f"{day_date.strftime('%A')}; arrive >= open_time and depart <= close_time (allow 60-90 min per attraction, "
+            "never start before opening time or finish past closing time). "
             "Use exact candidate_id from list below; set start_time/end_time in 24h HH:MM chronological order; "
             "write concise factual 1-2 sentence descriptions highlighting what visitors experience (never invent history); "
             f"transport='{request.transport or 'any'}' (no airport transfer unless 'flight')."
@@ -957,19 +1014,34 @@ class ContextBuilder:
         all_rests: list[tuple[str, dict[str, Any]]] = list(candidate_aliases.get("restaurants") or [])
         excluded = exclude_candidate_ids or set()
 
+        from app.cognitive.live_context_engine import parse_open_intervals_for_date
+
+        def _is_confirmed_closed_on_day(cand: dict[str, Any]) -> bool:
+            parsed = parse_open_intervals_for_date(
+                cand.get("opening_hours"),
+                day_date,
+                special_days=cand.get("special_days"),
+                opening_periods=cand.get("opening_periods"),
+                business_status=cand.get("business_status"),
+            )
+            return parsed.get("closed_all_day") is True
+
         assigned_aliases: list[str] = []
         for raw_id in (day_structure.get("attraction_ids") or []):
+            resolved_al = None
             if raw_id in by_alias:
-                assigned_aliases.append(raw_id)
+                resolved_al = raw_id
             elif raw_id in by_pid:
-                assigned_aliases.append(str(by_pid[raw_id]["_alias"]))
+                resolved_al = str(by_pid[raw_id]["_alias"])
+            if resolved_al and not _is_confirmed_closed_on_day(by_alias[resolved_al]):
+                assigned_aliases.append(resolved_al)
 
-        # Include assigned attractions + up to 2 unused non-excursion backups
+        # Include assigned open attractions + unused open non-excursion backups
         day_attr_pairs: list[tuple[str, dict[str, Any]]] = [
             (al, by_alias[al]) for al in assigned_aliases if al in by_alias
         ]
         day_has_excursion = any(bool(cand.get("is_excursion")) for _, cand in day_attr_pairs)
-        backups_needed = 0 if (concise_retry or day_has_excursion) else 2
+        backups_needed = 0 if (concise_retry or day_has_excursion) else max(2, 4 - len(day_attr_pairs))
         for al, cand in all_attrs:
             if backups_needed <= 0:
                 break
@@ -979,6 +1051,7 @@ class ContextBuilder:
                 and al not in excluded
                 and pid not in excluded
                 and not cand.get("is_excursion")
+                and not _is_confirmed_closed_on_day(cand)
             ):
                 day_attr_pairs.append((al, cand))
                 backups_needed -= 1
@@ -995,8 +1068,15 @@ class ContextBuilder:
         rest_cap = 4 if concise_retry or compression_level == "minimal" else 8
         unused_rests = [
             (al, r) for al, r in all_rests
-            if al not in excluded and str(r.get("place_id") or "") not in excluded
+            if al not in excluded
+            and str(r.get("place_id") or "") not in excluded
+            and not _is_confirmed_closed_on_day(r)
         ]
+        if len(unused_rests) < 3:
+            unused_rests = [
+                (al, r) for al, r in all_rests
+                if al not in excluded and str(r.get("place_id") or "") not in excluded
+            ]
         # Prefer restaurants nearest this day's attractions, breaking ties by rotated pool order
         if c_lat is not None and c_lon is not None and len(unused_rests) > rest_cap:
             def _rest_sort_key(pair: tuple[str, dict[str, Any]]) -> tuple[float, int]:
@@ -1010,9 +1090,10 @@ class ContextBuilder:
 
         day_rest_pairs = unused_rests[:rest_cap]
         if len(day_rest_pairs) < 3 and all_rests:
-            # Rotated slice across full pool only when unused pool is exhausted
-            offset = ((day_number - 1) * 3) % len(all_rests)
-            rotated = all_rests[offset:] + all_rests[:offset]
+            # Rotated slice across open pool first when unused pool is exhausted
+            open_rests = [(al, r) for al, r in all_rests if not _is_confirmed_closed_on_day(r)] or all_rests
+            offset = ((day_number - 1) * 3) % len(open_rests)
+            rotated = open_rests[offset:] + open_rests[:offset]
             seen_al = {al for al, _ in day_rest_pairs}
             for al, r in rotated:
                 if al not in seen_al:
@@ -1021,13 +1102,19 @@ class ContextBuilder:
                 if len(day_rest_pairs) >= rest_cap:
                     break
 
-        cand_lines: list[str] = ["=== VERIFIED CANDIDATE PLACES (pick using candidate_id) ==="]
+        cand_lines: list[str] = [f"=== VERIFIED CANDIDATE PLACES ({day_date.strftime('%A')} {day_date.isoformat()}) ==="]
         for al, p in day_attr_pairs:
             cat = str(p.get("display_category") or p.get("category") or "sights")
             prov = str(p.get("source") or "google")
             ver = "verified" if (p.get("verification") or {}).get("identity_verified", prov == "google") else "loc_match"
             tier = str(p.get("tourism_tier") or "major")
-            hrs = self._compact_hours_hint(p.get("opening_hours"))
+            hrs = self._compact_hours_hint(
+                p.get("opening_hours"),
+                target_date=day_date,
+                special_days=p.get("special_days"),
+                opening_periods=p.get("opening_periods"),
+                business_status=p.get("business_status"),
+            )
             hrs_bit = f" | {hrs}" if hrs else ""
             exc_bit = f" | EXCURSION~{p.get('distance_from_center_km')}km" if p.get("is_excursion") else ""
             cand_lines.append(f"{al}: {p['name']} [{cat}|{tier}|{ver}{exc_bit}]{hrs_bit}")
@@ -1035,7 +1122,15 @@ class ContextBuilder:
             prov = str(r.get("source") or "google")
             ver = "verified" if (r.get("verification") or {}).get("identity_verified", prov == "google") else "loc_match"
             price_bit = f"|{r['price_range']}" if r.get("price_range") else ""
-            cand_lines.append(f"{al}: {r['name']} [meal|{ver}{price_bit}]")
+            hrs = self._compact_hours_hint(
+                r.get("opening_hours"),
+                target_date=day_date,
+                special_days=r.get("special_days"),
+                opening_periods=r.get("opening_periods"),
+                business_status=r.get("business_status"),
+            )
+            hrs_bit = f" | {hrs}" if hrs else ""
+            cand_lines.append(f"{al}: {r['name']} [meal|{ver}{price_bit}]{hrs_bit}")
 
         # Day-specific weather ONLY if available (omit completely if unavailable)
         w_line = ""

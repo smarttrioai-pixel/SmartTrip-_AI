@@ -136,7 +136,9 @@ export function ActivityCard({
     enr?.photoAttributions ?? inline?.photoAttributions ?? activity.photoAttributions ?? null;
   const matchedName = enr?.matchedPlaceName ?? inline?.matchedPlaceName ?? null;
   const address = enr?.address ?? inline?.address ?? null;
-  const openingHours = enr?.openingHours ?? inline?.openingHours ?? null;
+  const openingHours = enr?.openingHours ?? activity.openingHours ?? inline?.openingHours ?? null;
+  const availabilityStatus = activity.availabilityStatus ?? null;
+  const availabilityNote = activity.availabilityNote ?? null;
   const rating = enr?.rating ?? activity.rating ?? inline?.rating ?? null;
   const reviewsCount = enr?.reviewsCount ?? activity.userRatingsTotal ?? inline?.reviewsCount ?? null;
   const category =
@@ -280,7 +282,9 @@ export function ActivityCard({
             <div className="min-w-0 flex-1">
               <p className="flex items-center gap-1.5 text-xs font-medium text-ink-400 dark:text-ink-500">
                 <ClockIcon className="h-3 w-3 shrink-0" />
-                {activity.time}
+                {activity.arrivalTime && activity.departureTime
+                  ? `${activity.arrivalTime} – ${activity.departureTime}`
+                  : activity.time}
                 {activity.mealType && (
                   <>
                     <span className="text-ink-200 dark:text-ink-700">·</span>
@@ -397,8 +401,23 @@ export function ActivityCard({
             )}
           </div>
 
-          {/* Opening hours + cost row */}
+          {/* Opening hours + availability confidence + cost row */}
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-400 dark:text-ink-500">
+            {availabilityStatus && (
+              <span
+                title={availabilityNote ?? availabilityStatus}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium ${
+                  availabilityStatus === "Confirmed Open"
+                    ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-900/20 dark:text-emerald-300"
+                    : availabilityStatus === "Confirmed Closed" || availabilityStatus === "Temporarily Closed"
+                    ? "bg-red-50 text-red-700 dark:bg-red-900/20 dark:text-red-300"
+                    : "bg-ink-50 text-ink-500 dark:bg-ink-800 dark:text-ink-400"
+                }`}
+              >
+                <ClockIcon className="h-3 w-3 shrink-0" />
+                {availabilityStatus}
+              </span>
+            )}
             {openingHours ? (
               <span className="flex items-center gap-1">
                 <ClockIcon className="h-3 w-3 shrink-0" />
