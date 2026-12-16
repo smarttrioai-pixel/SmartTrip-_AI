@@ -9,20 +9,23 @@ import { cn } from "@/shared/lib/utils";
 
 export default function DashboardLayout({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  const isPlanner = pathname.startsWith("/trip-planner");
+  const isWorkspace =
+    pathname.startsWith("/trip-planner") ||
+    pathname.startsWith("/navigation") ||
+    pathname.startsWith("/chat");
 
   return (
     <div
       className={cn(
         "flex bg-ink-50 dark:bg-ink-900",
-        isPlanner ? "h-[100dvh] overflow-hidden" : "min-h-screen"
+        isWorkspace ? "h-[100dvh] overflow-hidden" : "min-h-screen"
       )}
     >
       <DashboardSidebar />
       <main
         className={cn(
           "flex-1",
-          isPlanner ? "h-full overflow-hidden pb-16 lg:pb-0" : "overflow-y-auto pb-20 lg:pb-0"
+          isWorkspace ? "h-full overflow-hidden pb-16 lg:pb-0" : "overflow-y-auto pb-20 lg:pb-0"
         )}
       >
         {children}

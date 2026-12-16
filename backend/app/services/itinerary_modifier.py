@@ -51,6 +51,7 @@ Output JSON with this schema:
   "target_activity_id": "<id or null>",
   "target_activity_title": "<approximate title match if no id, or null>",
   "target_day": <day_number int or null>,
+  "preferred_place_name": "<specific place/attraction/restaurant requested by user, or null>",
   "constraints": {
     "category": "<category or null>",
     "budget_max": <float or null>,
@@ -65,6 +66,7 @@ Rules:
 - Output ONLY valid JSON. No prose, no markdown.
 - If action is remove_activity, only target_activity_id or target_activity_title is needed.
 - If action is move_activity, fill constraints.time and/or constraints.to_day.
+- If action is add_activity or replace_activity and user names a specific attraction or restaurant, put its name in preferred_place_name.
 - If action is unknown, still produce valid JSON with action=unknown.
 - Never make up activity IDs that don't exist in the itinerary.
 """
@@ -143,6 +145,251 @@ class ItineraryModifier:
             "updated_trip": updated_trip,
             "conflict": conflict,
         }
+
+    async def add_activity(
+        self,
+        trip: Trip,
+        day_number: int,
+        new_activity_data: dict,
+        user_id: str,
+        time_slot: str | None = None,
+    ) -> dict:
+        """Add a verified activity to a target day and recalculate travel times."""
+        days = [dict(d) for d in trip.days]
+        day = self._find_day(days, day_number)
+        if day is None:
+            return {"success": False, "message": f"Day {day_number} not found."}
+
+        activities = [dict(a) for a in day.get("activities", [])]
+        new_activity = dict(new_activity_data)
+        new_activity.setdefault("id", str(uuid.uuid4()))
+        if time_slot:
+            new_activity["time"] = time_slot
+        elif not new_activity.get("time"):
+            last_min = max((self._parse_time(a.get("time", "09:00")) for a in activities), default=540)
+            next_min = min(20 * 60 + 30, last_min + 90)
+            hr24, mn = divmod(next_min, 60)
+            new_activity["time"] = f"{hr24 % 12 or 12}:{mn:02d} {'AM' if hr24 < 12 else 'PM'}"
+        new_activity.setdefault("estimated_cost", 0.0)
+        new_activity.setdefault("location", trip.destination)
+        new_activity.setdefault("description", f"Visit {new_activity.get('title', 'attraction')} in {trip.destination}.")
+
+        activities.append(new_activity)
+        activities.sort(key=lambda a: self._parse_time(a.get("time", "09:00")))
+        self._recalculate_travel_times(activities)
+        day["activities"] = activities
+
+        conflict = self.validate_schedule(activities)
+        updated_trip = await self._persist(trip, days, user_id)
+        return {
+            "success": True,
+            "message": f"Added '{new_activity.get('title', 'activity')}' to Day {day_number}.",
+            "updated_trip": updated_trip,
+            "conflict": conflict,
+        }
+
+    async def propose_modification(self, trip: Trip, user_message: str) -> dict:
+        """
+        Build a grounded, dry-run modification proposal using Google Places discovery
+        and schedule conflict validation WITHOUT saving to Firestore.
+        """
+        plan = await self._parse_intent(trip, user_message)
+        action = str(plan.get("action") or "unknown")
+        constraints = plan.get("constraints") or {}
+        day_number = int(plan.get("target_day") or 1)
+        day_obj = self._find_day(trip.days, day_number)
+        if day_obj is None and trip.days:
+            day_number = int(trip.days[0].get("day_number") or 1)
+            day_obj = trip.days[0]
+
+        target_id = str(plan.get("target_activity_id") or "").strip()
+        target_title = str(plan.get("target_activity_title") or "").strip()
+        matched_act: dict | None = None
+        if day_obj:
+            acts = list(day_obj.get("activities") or [])
+            lookup = target_id or target_title
+            if lookup:
+                idx = self._find_activity_idx(acts, lookup)
+                if idx is not None:
+                    matched_act = acts[idx]
+
+        # Build existing activity titles set to avoid duplicates
+        existing_titles = {
+            str(a.get("title") or "").strip().lower()
+            for d in (trip.days or [])
+            for a in (d.get("activities") or [])
+        }
+
+        candidate_place: dict | None = None
+        if action in ("replace_activity", "add_activity"):
+            place_query = str(plan.get("preferred_place_name") or "").strip()
+            cat = str(constraints.get("category") or (matched_act or {}).get("category") or "").strip().lower()
+            candidate_place = await self._discover_candidate_place(
+                trip=trip,
+                query=place_query,
+                category=cat,
+                exclude_titles=existing_titles,
+            )
+
+        # Simulate day schedule to surface potential timing conflicts
+        schedule_warning: str | None = None
+        suggested_time = constraints.get("time") or ((matched_act or {}).get("time") if action == "replace_activity" else None)
+        if day_obj:
+            sim_acts = [dict(a) for a in (day_obj.get("activities") or [])]
+            if action == "add_activity":
+                if not suggested_time:
+                    last_min = max((self._parse_time(a.get("time", "09:00")) for a in sim_acts), default=540)
+                    next_min = min(20 * 60 + 30, last_min + 90)
+                    hr24, mn = divmod(next_min, 60)
+                    suggested_time = f"{hr24 % 12 or 12}:{mn:02d} {'AM' if hr24 < 12 else 'PM'}"
+                sim_acts.append({"title": (candidate_place or {}).get("title") or "New Activity", "time": suggested_time, "duration_minutes": 90})
+                sim_acts.sort(key=lambda a: self._parse_time(a.get("time", "09:00")))
+                schedule_warning = self.validate_schedule(sim_acts)
+            elif action == "move_activity" and matched_act:
+                to_day_num = int(constraints.get("to_day") or day_number)
+                to_day_obj = self._find_day(trip.days, to_day_num)
+                if to_day_obj:
+                    dst_acts = [dict(a) for a in (to_day_obj.get("activities") or []) if a.get("id") != matched_act.get("id")]
+                    moved = dict(matched_act)
+                    moved["time"] = suggested_time or matched_act.get("time", "10:00 AM")
+                    dst_acts.append(moved)
+                    dst_acts.sort(key=lambda a: self._parse_time(a.get("time", "09:00")))
+                    schedule_warning = self.validate_schedule(dst_acts)
+
+        can_confirm = action in ("remove_activity", "move_activity", "replace_activity", "add_activity") and (
+            action not in ("replace_activity", "add_activity") or candidate_place is not None or bool(plan.get("preferred_place_name"))
+        )
+
+        return {
+            "requires_confirmation": bool(can_confirm),
+            "proposal_id": str(uuid.uuid4()),
+            "trip_id": trip.id,
+            "destination": trip.destination,
+            "action": action,
+            "target_day": day_number,
+            "to_day": int(constraints.get("to_day") or day_number),
+            "target_activity_id": (matched_act or {}).get("id") or target_id or None,
+            "target_activity_title": (matched_act or {}).get("title") or target_title or None,
+            "new_time": suggested_time,
+            "summary": str(plan.get("explanation") or "Review proposed itinerary change before saving."),
+            "candidate_place": candidate_place,
+            "schedule_warning": schedule_warning,
+        }
+
+    async def apply_confirmed_proposal(self, trip: Trip, proposal: dict, user_id: str) -> dict:
+        """Execute a user-confirmed modification proposal and persist to Firestore."""
+        action = str(proposal.get("action") or "")
+        day_num = int(proposal.get("target_day") or 1)
+        act_id = str(proposal.get("target_activity_id") or proposal.get("target_activity_title") or "").strip()
+        candidate = proposal.get("candidate_place") if isinstance(proposal.get("candidate_place"), dict) else None
+
+        if action == "remove_activity":
+            if not act_id:
+                return {"success": False, "message": "Missing target activity to remove."}
+            return await self.remove_activity(trip, day_num, act_id, user_id)
+
+        if action == "move_activity":
+            if not act_id:
+                return {"success": False, "message": "Missing target activity to move."}
+            to_day = int(proposal.get("to_day") or day_num)
+            new_time = str(proposal.get("new_time") or "10:00 AM")
+            return await self.move_activity(trip, act_id, day_num, to_day, new_time, user_id)
+
+        if action == "replace_activity":
+            if not act_id or not candidate:
+                return {"success": False, "message": "Missing target activity or verified replacement place."}
+            return await self.replace_activity(trip, day_num, act_id, candidate, user_id)
+
+        if action == "add_activity":
+            if not candidate:
+                return {"success": False, "message": "No verified place data found to add."}
+            return await self.add_activity(
+                trip,
+                day_num,
+                candidate,
+                user_id,
+                time_slot=proposal.get("new_time"),
+            )
+
+        return {"success": False, "message": f"Unsupported modification action: {action}"}
+
+    async def _discover_candidate_place(
+        self,
+        *,
+        trip: Trip,
+        query: str,
+        category: str,
+        exclude_titles: set[str],
+    ) -> dict | None:
+        """Discover a real candidate place via Google Places API (New) for chat proposals."""
+        from urllib.parse import quote
+        from app.cognitive.destination_intelligence import build_verification_info
+        from app.integrations.google_places_provider import get_google_places_provider
+
+        google = get_google_places_provider()
+        if not getattr(google, "is_available", False):
+            return None
+
+        try:
+            geo = await google.geocode(trip.destination)
+            lat = geo.lat if geo else 0.0
+            lon = geo.lon if geo else 0.0
+            search_q = f"{query} {trip.destination}".strip() if query else f"{category or 'tourist attraction'} in {trip.destination}"
+            if "restaurant" in category or "meal" in category or "food" in category:
+                candidates = await google.search_restaurants(lat=lat, lon=lon, food_query=search_q, radius_m=10000, limit=8)
+            else:
+                candidates = await google.search_attractions_by_text(query=search_q, lat=lat, lon=lon, radius_m=15000, limit=8)
+
+            chosen = None
+            for c in candidates:
+                if c.name.strip().lower() not in exclude_titles:
+                    chosen = c
+                    break
+            if chosen is None and candidates:
+                chosen = candidates[0]
+            if chosen is None:
+                return None
+
+            v_info = build_verification_info(chosen)
+            photo_ref = getattr(chosen, "photo_reference", None)
+            photo_url = (
+                f"/api/v1/places/photo?ref={quote(str(photo_ref), safe='')}&max_width=800"
+                if photo_ref else None
+            )
+            extra = chosen.extra if isinstance(chosen.extra, dict) else {}
+            return {
+                "id": str(uuid.uuid4()),
+                "title": chosen.name,
+                "place_id": chosen.place_id,
+                "description": chosen.summary or f"Visit {chosen.name} in {trip.destination}.",
+                "location": chosen.address or trip.destination,
+                "category": category or ("meal" if "restaurant" in (chosen.types or []) else "attraction"),
+                "estimated_cost": 0.0,
+                "rating": chosen.rating,
+                "user_ratings_total": chosen.user_ratings_total,
+                "opening_hours": chosen.opening_hours,
+                "open_now": extra.get("open_now"),
+                "verified": bool(v_info.get("identity_verified", False)),
+                "verification": v_info,
+                "place_provider": "google",
+                "place_enrichment": {
+                    "found": True,
+                    "matched_place_name": chosen.name,
+                    "place_id": chosen.place_id,
+                    "image_url": photo_url,
+                    "address": chosen.address,
+                    "lat": chosen.lat,
+                    "lon": chosen.lon,
+                    "rating": chosen.rating,
+                    "reviews_count": chosen.user_ratings_total,
+                    "opening_hours": chosen.opening_hours,
+                    "verified": bool(v_info.get("identity_verified", False)),
+                    "verification": v_info,
+                },
+            }
+        except Exception as exc:
+            logger.warning("Chat modification place discovery failed: %s", exc)
+            return None
 
     async def move_activity(
         self,

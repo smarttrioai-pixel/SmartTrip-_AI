@@ -376,12 +376,17 @@ def _parse_opening_hours_metadata(place_data: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         utc_offset_int = None
 
+    open_now_val: bool | None = None
+    if isinstance(hours_obj, dict) and isinstance(hours_obj.get("openNow"), bool):
+        open_now_val = hours_obj.get("openNow")
+
     return {
         "opening_hours": raw_hours,
         "opening_hours_source": selected_key or "unavailable",
         "opening_periods": structured_periods,
         "special_days": sorted(special_days_map.values(), key=lambda x: x["date"]),
         "utc_offset_minutes": utc_offset_int,
+        "open_now": open_now_val,
     }
 
 
@@ -490,6 +495,7 @@ def _normalize_candidate(place: dict[str, Any], *, source_lat: float, source_lon
             "opening_periods": hours_meta.get("opening_periods") or [],
             "special_days": hours_meta.get("special_days") or [],
             "utc_offset_minutes": hours_meta.get("utc_offset_minutes"),
+            "open_now": hours_meta.get("open_now"),
             "primary_type": primary_type,
             "summary": summary_txt,
         },
@@ -1214,6 +1220,127 @@ class GooglePlacesProvider(PlaceProvider):
         )
         self._geocode_cache[cache_key] = point
         return point
+
+    async def autocomplete_places(
+        self,
+        query: str,
+        *,
+        lat: float | None = None,
+        lon: float | None = None,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """
+        Real place autocomplete suggestions via Google Places Text Search (New),
+        returning verified coordinates and display labels in one request.
+        """
+        cleaned = (query or "").strip()
+        if len(cleaned) < 2:
+            return []
+        if not self._check_key("autocomplete_places"):
+            return []
+
+        cache_key = f"ac:{cleaned.lower()[:80]}:{round(lat, 2) if lat is not None else 'x'}:{round(lon, 2) if lon is not None else 'y'}:{limit}"
+        cached = self._get_search_cached(cache_key)
+        if cached is not None:
+            return [
+                {
+                    "place_id": c.place_id,
+                    "label": c.name,
+                    "secondary_text": c.address or "",
+                    "display_name": f"{c.name}, {c.address}" if c.address and c.name.lower() not in c.address.lower() else (c.address or c.name),
+                    "lat": c.lat,
+                    "lon": c.lon,
+                    "source": "google_places",
+                }
+                for c in cached
+            ]
+
+        candidates = await self._text_search(
+            query=cleaned,
+            lat=float(lat or 0.0),
+            lon=float(lon or 0.0),
+            radius_m=50000,
+            limit=max(1, min(limit, 8)),
+            operation_label="navigation_autocomplete",
+        )
+        if candidates:
+            self._set_search_cached(cache_key, candidates)
+        return [
+            {
+                "place_id": c.place_id,
+                "label": c.name,
+                "secondary_text": c.address or "",
+                "display_name": f"{c.name}, {c.address}" if c.address and c.name.lower() not in c.address.lower() else (c.address or c.name),
+                "lat": c.lat,
+                "lon": c.lon,
+                "source": "google_places",
+            }
+            for c in candidates
+        ]
+
+    async def search_nearby_category_pois(
+        self,
+        *,
+        lat: float,
+        lon: float,
+        category: str,
+        radius_m: int = 5000,
+        limit: int = 15,
+    ) -> list[PlaceCandidate]:
+        """
+        Search real POIs near coordinates for navigation stop categories using Google Places (New):
+        restaurants, fuel_stations, hotels, tourist_attractions, hospitals, parking, rest_areas.
+        """
+        if not self._check_key("search_nearby_category_pois"):
+            return []
+
+        norm_cat = (category or "tourist_attractions").strip().lower()
+        cat_types_map: dict[str, list[str]] = {
+            "restaurant": ["restaurant", "cafe"],
+            "restaurants": ["restaurant", "cafe"],
+            "fuel": ["gas_station"],
+            "fuel_station": ["gas_station"],
+            "fuel_stations": ["gas_station"],
+            "gas_station": ["gas_station"],
+            "hotel": ["lodging"],
+            "hotels": ["lodging"],
+            "lodging": ["lodging"],
+            "attraction": ["tourist_attraction", "historical_landmark", "museum"],
+            "tourist_attraction": ["tourist_attraction", "historical_landmark", "museum"],
+            "tourist_attractions": ["tourist_attraction", "historical_landmark", "museum", "park"],
+            "hospital": ["hospital"],
+            "hospitals": ["hospital"],
+            "parking": ["parking"],
+            "rest_area": ["rest_stop", "cafe"],
+            "rest_areas": ["rest_stop", "cafe"],
+            "rest_stop": ["rest_stop"],
+        }
+        included_types = cat_types_map.get(norm_cat, ["tourist_attraction"])
+        cache_key = f"nav_poi:{norm_cat}:{round(lat, 3)},{round(lon, 3)}:{radius_m}:{limit}"
+        cached = self._get_search_cached(cache_key)
+        if cached is not None:
+            return cached
+
+        candidates = await self._nearby_search(
+            lat=lat,
+            lon=lon,
+            included_types=included_types,
+            radius_m=max(500, min(int(radius_m), 50000)),
+            limit=max(1, min(int(limit), 20)),
+            operation_label=f"nav_nearby_{norm_cat}",
+        )
+        if not candidates and not self._auth_failed and norm_cat in ("rest_area", "rest_areas", "rest_stop"):
+            candidates = await self._text_search(
+                query="highway rest area",
+                lat=lat,
+                lon=lon,
+                radius_m=max(2000, min(int(radius_m), 50000)),
+                limit=min(limit, 10),
+                operation_label="nav_nearby_rest_area_text",
+            )
+        if candidates:
+            self._set_search_cached(cache_key, candidates)
+        return candidates
 
     async def fetch_photo_media(
         self,

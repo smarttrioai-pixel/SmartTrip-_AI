@@ -353,11 +353,15 @@ async def get_current_user(
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
 from app.repositories.diary_repository import DiaryRepository
+from app.repositories.route_repository import RouteRepository
 from app.services.diary_service import DiaryService
 from app.integrations.gemini_vision_service import GeminiVisionService, get_gemini_vision_service
 
 def get_diary_repository(db: Annotated[AsyncClient, Depends(get_db)]) -> DiaryRepository:
     return DiaryRepository(db)
+
+def get_route_repository(db: Annotated[AsyncClient, Depends(get_db)]) -> RouteRepository:
+    return RouteRepository(db)
 
 def get_diary_service(
     diary_repo: Annotated[DiaryRepository, Depends(get_diary_repository)],
