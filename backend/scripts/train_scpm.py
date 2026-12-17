@@ -71,16 +71,18 @@ async def main(user_id: str, force: bool = False) -> None:
     print(f"Negative:        {meta.negative_count}")
 
     if meta.accuracy is not None:
+        base_str = f"{meta.baseline_accuracy:.4f}" if meta.baseline_accuracy is not None else "unavailable"
         print(f"\nEvaluation Metrics:")
-        print(f"  Accuracy:        {meta.accuracy:.4f}  (baseline: {meta.baseline_accuracy:.4f})")
-        print(f"  Precision:       {meta.precision:.4f}")
-        print(f"  Recall:          {meta.recall:.4f}")
-        print(f"  F1 Score:        {meta.f1:.4f}")
+        print(f"  Accuracy:        {meta.accuracy:.4f}  (baseline: {base_str})")
+        print(f"  Precision:       {meta.precision:.4f}" if meta.precision is not None else "  Precision:       unavailable")
+        print(f"  Recall:          {meta.recall:.4f}" if meta.recall is not None else "  Recall:          unavailable")
+        print(f"  F1 Score:        {meta.f1:.4f}" if meta.f1 is not None else "  F1 Score:        unavailable")
         if meta.roc_auc is not None:
             print(f"  ROC AUC:         {meta.roc_auc:.4f}")
     else:
+        base_str = f"{meta.baseline_accuracy:.4f}" if meta.baseline_accuracy is not None else "unavailable"
         print(f"\n⚠️  Insufficient data for split-based evaluation.")
-        print(f"   Baseline accuracy: {meta.baseline_accuracy:.4f}")
+        print(f"   Baseline accuracy: {base_str}")
 
     if meta.coefficients:
         print(f"\nTop Feature Importances (by |coefficient|):")

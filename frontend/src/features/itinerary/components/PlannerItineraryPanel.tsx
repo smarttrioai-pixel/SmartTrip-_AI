@@ -68,7 +68,11 @@ function ActiveTripContent({
     type: "success" | "error";
     text: string;
   } | null>(null);
-  const { submitFeedback, getFeedbackState } = useFeedback(trip.id);
+  const dailyBudgetHint =
+    trip.budget > 0 && (trip.days?.length ?? 0) > 0
+      ? Number((trip.budget / trip.days.length).toFixed(2))
+      : null;
+  const { submitFeedback, getFeedbackState } = useFeedback(trip.id, dailyBudgetHint);
 
   const [alternativesActivity, setAlternativesActivity] = useState<{
     activity: Activity;

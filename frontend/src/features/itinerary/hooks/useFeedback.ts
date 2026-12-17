@@ -27,6 +27,11 @@ export interface FeedbackInput {
   rejectionReason?: RejectionReason | null;
   rating?: number | null;
   freeText?: string | null;
+  estimatedCost?: number | null;
+  dailyBudgetHint?: number | null;
+  weatherScore?: number | null;
+  openingHrsScore?: number | null;
+  contextComposite?: number | null;
 }
 
 export type FeedbackStatus = "idle" | "pending" | "success" | "error";
@@ -41,8 +46,9 @@ export interface FeedbackState {
  * Per-activity feedback hook.
  *
  * @param tripId  The trip ID this activity belongs to.
+ * @param defaultDailyBudgetHint  Optional trip daily budget fallback (`trip.budget / days.length`).
  */
-export function useFeedback(tripId: string) {
+export function useFeedback(tripId: string, defaultDailyBudgetHint?: number | null) {
   // Map from activity title → feedback state so each activity card
   // has independent state within the same trip view.
   const [stateMap, setStateMap] = useState<Record<string, FeedbackState>>({});
@@ -75,6 +81,14 @@ export function useFeedback(tripId: string) {
           rejection_reason: input.rejectionReason ?? null,
           rating: input.rating ?? null,
           free_text: input.freeText ?? null,
+          estimated_cost: input.estimatedCost ?? null,
+          daily_budget_hint:
+            input.dailyBudgetHint !== undefined
+              ? input.dailyBudgetHint
+              : (defaultDailyBudgetHint ?? null),
+          weather_score: input.weatherScore ?? null,
+          opening_hrs_score: input.openingHrsScore ?? null,
+          context_composite: input.contextComposite ?? null,
         });
 
         setStateMap((prev) => ({
@@ -99,7 +113,7 @@ export function useFeedback(tripId: string) {
         }, 3000);
       }
     },
-    [tripId]
+    [tripId, defaultDailyBudgetHint]
   );
 
   return { submitFeedback, getFeedbackState };

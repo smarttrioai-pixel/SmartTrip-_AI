@@ -12,7 +12,7 @@ IMPORTANT — no data-leakage design:
 Feature vector (16 dimensions):
   [0-6]  Category one-hot: attraction, culture, museum, nature,
                             meal, transport, other
-  [7]    cost_ratio         = estimated_cost / daily_budget_hint (clamped [0,3])
+  [7]    cost_ratio         = estimated_cost / daily_budget_hint (clamped [0,3]; 0.0 when cost/budget missing)
   [8]    weather_score      = ContextEngine weather (0.0–1.0)
   [9]    opening_hrs_score  = ContextEngine opening hours (0.0–1.0)
   [10]   context_composite  = ContextEngine composite (0.0–1.0)
@@ -23,6 +23,8 @@ Feature vector (16 dimensions):
   [15]   pace_preference    = user behavioral weight (–1.0 to 1.0)
 """
 from __future__ import annotations
+
+import math
 
 CATEGORIES = ["attraction", "culture", "museum", "nature", "meal", "transport", "other"]
 
@@ -36,9 +38,38 @@ FEATURE_NAMES: list[str] = (
 N_FEATURES = len(FEATURE_NAMES)  # 16
 
 
+def _normalize_category(category: str | None) -> str:
+    raw = (category or "other").lower().strip()
+    if raw in CATEGORIES:
+        return raw
+    if any(k in raw for k in ("meal", "food", "dining", "restaurant", "cafe", "bakery")):
+        return "meal"
+    if "museum" in raw:
+        return "museum"
+    if any(k in raw for k in ("heritage", "history", "religious", "spiritual", "temple", "culture")):
+        return "culture"
+    if any(k in raw for k in ("nature", "wildlife", "beach", "coastal", "park", "garden")):
+        return "nature"
+    if any(k in raw for k in ("sights", "viewpoint", "adventure", "attraction", "landmark", "shopping")):
+        return "attraction"
+    if any(k in raw for k in ("transport", "transit", "flight", "train")):
+        return "transport"
+    return "other"
+
+
+def _safe_float(v: object) -> float | None:
+    if v is None:
+        return None
+    try:
+        num = float(v)
+        return num if math.isfinite(num) else None
+    except (TypeError, ValueError):
+        return None
+
+
 class FeatureExtractor:
     """
-    Stateless feature extractor.  All inputs must be available before the
+    Stateless feature extractor. All inputs must be available before the
     user provides feedback (guaranteed by design — see data flow in SCPM_DESIGN.md).
     """
 
@@ -46,41 +77,38 @@ class FeatureExtractor:
         self,
         *,
         category: str,
-        estimated_cost: float,
-        daily_budget_hint: float,
-        weather_score: float,
-        opening_hrs_score: float,
-        context_composite: float,
-        budget_sensitivity: float,
-        crowd_aversion: float,
-        novelty_seeking: float,
-        distance_tolerance: float,
-        pace_preference: float,
+        estimated_cost: float | None,
+        daily_budget_hint: float | None,
+        weather_score: float | None,
+        opening_hrs_score: float | None,
+        context_composite: float | None,
+        budget_sensitivity: float | None,
+        crowd_aversion: float | None,
+        novelty_seeking: float | None,
+        distance_tolerance: float | None,
+        pace_preference: float | None,
     ) -> list[float]:
         """
         Return a 16-element feature vector.
 
-        All floats outside expected ranges are clamped to prevent model instability.
-        Missing/unknown values use neutral defaults (0.5 for scores, 0.0 for weights).
+        Missing/None values on cost or budget are NOT replaced with fabricated
+        dollar amounts — cost_ratio safely evaluates to 0.0 when either is missing
+        or daily_budget_hint <= 0.
         """
-        # Category one-hot (7 dims)
-        cat = (category or "other").lower().strip()
-        if cat not in CATEGORIES:
-            cat = "other"
+        cat = _normalize_category(category)
         cat_ohe = [1.0 if cat == c else 0.0 for c in CATEGORIES]
 
-        # Cost ratio — clamped to [0, 3] so extreme outliers don't destabilise LR
-        if daily_budget_hint > 0:
-            cost_ratio = min(3.0, max(0.0, estimated_cost / daily_budget_hint))
+        cost_val = _safe_float(estimated_cost)
+        budget_val = _safe_float(daily_budget_hint)
+        if cost_val is not None and budget_val is not None and budget_val > 0.0:
+            cost_ratio = min(3.0, max(0.0, cost_val / budget_val))
         else:
             cost_ratio = 0.0
 
-        # Context scores — clamped [0, 1]
-        weather = _clamp01(weather_score)
-        opening = _clamp01(opening_hrs_score)
-        ctx = _clamp01(context_composite)
+        weather = _clamp01(weather_score, default=0.5)
+        opening = _clamp01(opening_hrs_score, default=0.75)
+        ctx = _clamp01(context_composite, default=0.5)
 
-        # Behavioral weights — clamped [–1, 1]
         b_sens = _clamp11(budget_sensitivity)
         c_aver = _clamp11(crowd_aversion)
         n_seek = _clamp11(novelty_seeking)
@@ -91,13 +119,11 @@ class FeatureExtractor:
                           b_sens, c_aver, n_seek, d_tol, p_pref]
 
     def extract_from_record(self, record: dict) -> list[float]:
-        """
-        Convenience method: extract features from a SCPMTrainingRecord dict.
-        """
+        """Extract features from a SCPMTrainingRecord dict."""
         return self.extract(
             category=record.get("category", "other"),
-            estimated_cost=record.get("estimated_cost", 0.0),
-            daily_budget_hint=record.get("daily_budget_hint", 0.0),
+            estimated_cost=record.get("estimated_cost"),
+            daily_budget_hint=record.get("daily_budget_hint"),
             weather_score=record.get("weather_score", 0.5),
             opening_hrs_score=record.get("opening_hrs_score", 0.75),
             context_composite=record.get("context_composite", 0.5),
@@ -109,9 +135,11 @@ class FeatureExtractor:
         )
 
 
-def _clamp01(v: float) -> float:
-    return max(0.0, min(1.0, float(v) if v is not None else 0.5))
+def _clamp01(v: float | None, *, default: float = 0.5) -> float:
+    num = _safe_float(v)
+    return max(0.0, min(1.0, num if num is not None else default))
 
 
-def _clamp11(v: float) -> float:
-    return max(-1.0, min(1.0, float(v) if v is not None else 0.0))
+def _clamp11(v: float | None) -> float:
+    num = _safe_float(v)
+    return max(-1.0, min(1.0, num if num is not None else 0.0))

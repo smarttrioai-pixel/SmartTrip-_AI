@@ -73,19 +73,19 @@ async def main(user_id: str, output_json: str | None = None) -> None:
     X = np.array([extractor.extract_from_record(r) for r in valid_records], dtype=np.float64)
     y = np.array([r["label"] for r in valid_records], dtype=np.int32)
 
-    # Scale using StandardScaler (refit for evaluation)
+    from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
     from sklearn.linear_model import LogisticRegression
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
+    cv_pipe = make_pipeline(
+        StandardScaler(),
+        LogisticRegression(max_iter=1000, class_weight="balanced", solver="lbfgs", random_state=42),
+    )
 
-    lr = LogisticRegression(max_iter=1000, class_weight="balanced", solver="lbfgs", random_state=42)
-
-    # Cross-validated evaluation
-    k = min(5, max(3, n_valid // 5))
+    # Cross-validated evaluation (Zero-leakage: StandardScaler fitted inside each fold)
+    k = min(5, max(2, n_valid // 5), n_pos, n_neg)
     cv = StratifiedKFold(n_splits=k, shuffle=True, random_state=42)
-    y_pred = cross_val_predict(lr, X_scaled, y, cv=cv)
-    y_prob = cross_val_predict(lr, X_scaled, y, cv=cv, method="predict_proba")[:, 1]
+    y_pred = cross_val_predict(cv_pipe, X, y, cv=cv)
+    y_prob = cross_val_predict(cv_pipe, X, y, cv=cv, method="predict_proba")[:, 1]
 
     acc = accuracy_score(y, y_pred)
     baseline = max(n_pos, n_neg) / n_valid

@@ -128,14 +128,16 @@ async def train_model(
     )
 
     if meta.status == ModelStatus.ACTIVE:
+        acc_str = f"{meta.accuracy:.3f}" if meta.accuracy is not None else "unavailable (n<20)"
+        base_str = f"{meta.baseline_accuracy:.3f}" if meta.baseline_accuracy is not None else "unavailable"
         msg = (
             f"Model trained successfully on {meta.sample_count} samples. "
-            f"Accuracy: {meta.accuracy:.3f} (baseline: {meta.baseline_accuracy:.3f}). "
+            f"Accuracy: {acc_str} (baseline: {base_str}). "
             f"SCPM is now active and will influence recommendations."
         )
     else:
         msg = (
-            f"Insufficient data for training. Need ≥10 total, ≥3 positive, ≥3 negative. "
+            f"Insufficient data for training. Need >=10 total, >=3 positive, >=3 negative. "
             f"Currently: {meta.sample_count} total, "
             f"{meta.positive_count} positive, {meta.negative_count} negative."
         )
@@ -166,10 +168,12 @@ async def get_model_status(
     meta = await scpm_repo.get_model_metadata(current_user.id)
 
     if meta.status == ModelStatus.ACTIVE:
+        acc_str = f"{meta.accuracy:.3f}" if meta.accuracy is not None else "unavailable (n<20)"
+        base_str = f"{meta.baseline_accuracy:.3f}" if meta.baseline_accuracy is not None else "unavailable"
         message = (
             f"SCPM is active. Using trained ML model for personalization. "
             f"Trained on {meta.sample_count} feedback events. "
-            f"Accuracy: {meta.accuracy:.3f} (baseline: {meta.baseline_accuracy:.3f})."
+            f"Accuracy: {acc_str} (baseline: {base_str})."
         )
     elif meta.status == ModelStatus.INSUFFICIENT_DATA:
         total, pos, neg = await scpm_repo.count_training_records(current_user.id)
@@ -236,6 +240,11 @@ async def get_explanation(
         for item in importances if item["coefficient"] < 0
     ][:8]
 
+    acc_note = (
+        f"Model accuracy: {meta.accuracy:.3f}."
+        if meta.accuracy is not None
+        else "Evaluation metrics unavailable until >=20 samples are collected."
+    )
     return ExplanationResponse(
         model_active=True,
         model_version=meta.model_version,
@@ -244,6 +253,6 @@ async def get_explanation(
         note=(
             f"Coefficients represent log-odds (positive = more likely to accept). "
             f"Trained on {meta.sample_count} feedback events. "
-            f"Model accuracy: {meta.accuracy:.3f}."
+            f"{acc_note}"
         ),
     )

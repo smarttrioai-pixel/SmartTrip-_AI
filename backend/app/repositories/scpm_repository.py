@@ -38,8 +38,12 @@ class SCPMRepository:
     # Training records
     # ------------------------------------------------------------------
 
-    async def add_training_record(self, record: SCPMTrainingRecord) -> None:
-        """Append one labelled training record to Firestore (async, fire-and-forget safe)."""
+    async def add_training_record(self, record: SCPMTrainingRecord) -> bool:
+        """
+        Append or upsert one labelled training record to Firestore.
+        Returns True if this is a brand-new record (vs updating an existing deduplicated record),
+        so retraining counters aren't artificially inflated by duplicate retries.
+        """
         try:
             doc_ref = (
                 self._db
@@ -48,12 +52,20 @@ class SCPMRepository:
                 .collection("records")
                 .document(record.id)
             )
+            try:
+                existing = await doc_ref.get()
+                existed = bool(getattr(existing, "exists", False))
+            except Exception:
+                existed = False
+
             await doc_ref.set(record.to_dict())
-            logger.debug("SCPM_RECORD_SAVED user=%s record=%s label=%d",
-                         record.user_id, record.id, record.label)
+            logger.debug("SCPM_RECORD_SAVED user=%s record=%s label=%d existed=%s",
+                         record.user_id, record.id, record.label, existed)
+            return not existed
         except Exception as exc:
             # Training record failures must not crash the feedback endpoint
             logger.error("SCPM_RECORD_ERROR user=%s error=%s", record.user_id, exc)
+            return False
 
     async def get_training_records(self, user_id: str, limit: int = 500) -> list[dict[str, Any]]:
         """Retrieve all training records for a user (up to limit)."""

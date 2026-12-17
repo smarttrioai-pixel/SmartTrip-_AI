@@ -28,6 +28,11 @@ export interface ActivityFeedbackPayload {
   rejection_reason?: RejectionReason | null;
   rating?: number | null;
   free_text?: string | null;
+  estimated_cost?: number | null;
+  daily_budget_hint?: number | null;
+  weather_score?: number | null;
+  opening_hrs_score?: number | null;
+  context_composite?: number | null;
 }
 
 export interface ActivityFeedbackResult {

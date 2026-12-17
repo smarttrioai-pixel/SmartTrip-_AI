@@ -4,17 +4,12 @@ SCPM Trainer — trains a Logistic Regression model on user feedback records.
 Design decisions:
   - Model: LogisticRegression(class_weight='balanced') — handles class imbalance
     without requiring equal positive/negative counts.
-  - Scaler: StandardScaler applied before LR — important for coefficient
-    interpretability and convergence speed.
-  - Evaluation: uses stratified split when n >= 20, otherwise leave-one-out
-    cross-validation. Reports "insufficient_data" honestly when n < threshold.
+  - Zero-leakage evaluation: cross_val_predict evaluates a full
+    sklearn Pipeline(StandardScaler, LogisticRegression) so scaling statistics
+    are fitted strictly inside each training fold, never leaked from validation folds.
   - Coefficients stored as plain lists (not pickle) for Firestore compatibility.
-  - Model is only marked ACTIVE if training is valid (metrics computed).
-
-Cold-start policy (from config, defaults):
-  SCPM_MIN_TOTAL_SAMPLES = 10
-  SCPM_MIN_POSITIVE_SAMPLES = 3
-  SCPM_MIN_NEGATIVE_SAMPLES = 3
+  - Never fabricates evaluation metrics when sample count < MIN_FOR_SPLIT or
+    minority class size < 2 (sets metrics to None honestly).
 """
 from __future__ import annotations
 
@@ -31,6 +26,7 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from app.cognitive.scpm.feature_extractor import FEATURE_NAMES, FeatureExtractor
@@ -50,10 +46,6 @@ MIN_FOR_SPLIT = 20
 class SCPMTrainer:
     """
     Trains a Logistic Regression model from SCPMTrainingRecord dicts.
-
-    Usage:
-        trainer = SCPMTrainer()
-        metadata = trainer.train(user_id="uid", records=[...])
     """
 
     def __init__(
@@ -67,29 +59,53 @@ class SCPMTrainer:
         self._min_negative = min_negative
         self._extractor = FeatureExtractor()
 
+    @staticmethod
+    def _deduplicate_records(records: list[dict]) -> list[dict]:
+        """
+        Deduplicate repeated feedback on the same (trip_id, activity_title) when both
+        identifiers are present, preserving the latest record. Records lacking
+        trip_id/activity_title (e.g., anonymous/synthetic records) are kept as-is.
+        """
+        deduped_anonymous: list[dict] = []
+        by_key: dict[tuple[str, str], dict] = {}
+        order_keys: list[tuple[str, str]] = []
+
+        for r in records:
+            trip_id = str(r.get("trip_id") or "").strip()
+            title = str(r.get("activity_title") or "").strip().lower()
+            if trip_id and title:
+                key = (trip_id, title)
+                if key not in by_key:
+                    order_keys.append(key)
+                by_key[key] = r
+            else:
+                deduped_anonymous.append(r)
+
+        return [by_key[k] for k in order_keys] + deduped_anonymous
+
     def train(self, user_id: str, records: list[dict]) -> ModelMetadata:
         """
         Train SCPM on labelled records. Returns updated ModelMetadata.
-
-        records: list of SCPMTrainingRecord.to_dict() outputs.
-        Each record must have a 'label' key: 1 (accept) or 0 (reject).
-
-        The caller (SCPMRepository) is responsible for retrieving records.
         """
         meta = ModelMetadata(user_id=user_id)
-        meta.sample_count = len(records)
 
-        # ---- 1. Validate labels ----
+        # ---- 1. Validate labels & deduplicate ----
         valid = [r for r in records if r.get("label") in (0, 1)]
         if len(valid) < len(records):
             logger.warning(
                 "SCPM_TRAIN_WARN user=%s dropped %d records with invalid labels",
                 user_id, len(records) - len(valid),
             )
-        records = valid
+        deduped = self._deduplicate_records(valid)
+        if len(deduped) < len(valid):
+            logger.info(
+                "SCPM_TRAIN_DEDUP user=%s removed %d duplicate feedback records",
+                user_id, len(valid) - len(deduped),
+            )
+        records = deduped
         n = len(records)
 
-        labels = [r["label"] for r in records]
+        labels = [int(r["label"]) for r in records]
         n_pos = sum(labels)
         n_neg = n - n_pos
         meta.sample_count = n
@@ -105,33 +121,31 @@ class SCPMTrainer:
             meta.status = ModelStatus.INSUFFICIENT_DATA
             return meta
 
-        # ---- 3. Build feature matrix ----
+        # ---- 3. Build raw feature matrix (no scaling before CV!) ----
         X = np.array([self._extractor.extract_from_record(r) for r in records], dtype=np.float64)
         y = np.array(labels, dtype=np.int32)
 
-        # ---- 4. Scale features ----
-        scaler = StandardScaler()
-        X_scaled = scaler.fit_transform(X)
+        def _make_lr() -> LogisticRegression:
+            return LogisticRegression(
+                max_iter=1000,
+                class_weight="balanced",
+                solver="lbfgs",
+                C=1.0,
+                random_state=42,
+            )
 
-        # ---- 5. Train model ----
-        lr = LogisticRegression(
-            max_iter=1000,
-            class_weight="balanced",
-            solver="lbfgs",
-            C=1.0,
-            random_state=42,
-        )
+        # ---- 4. Zero-leakage Cross-Validated Evaluation ----
+        meta.baseline_accuracy = float(max(n_pos, n_neg) / n)
+        min_class = min(n_pos, n_neg)
+        k = min(5, max(2, n // 10), min_class)
 
-        # ---- 6. Evaluate ----
-        if n >= MIN_FOR_SPLIT:
-            # Stratified K-Fold cross-validation (k=3 for small datasets)
-            k = min(5, max(3, n // 10))
+        if n >= MIN_FOR_SPLIT and min_class >= 2 and k >= 2:
+            cv_pipe = make_pipeline(StandardScaler(), _make_lr())
             cv = StratifiedKFold(n_splits=k, shuffle=True, random_state=42)
-            y_pred = cross_val_predict(lr, X_scaled, y, cv=cv)
-            y_prob = cross_val_predict(lr, X_scaled, y, cv=cv, method="predict_proba")[:, 1]
+            y_pred = cross_val_predict(cv_pipe, X, y, cv=cv)
+            y_prob = cross_val_predict(cv_pipe, X, y, cv=cv, method="predict_proba")[:, 1]
 
             meta.accuracy = float(accuracy_score(y, y_pred))
-            meta.baseline_accuracy = float(max(n_pos, n_neg) / n)
             meta.precision = float(precision_score(y, y_pred, zero_division=0))
             meta.recall = float(recall_score(y, y_pred, zero_division=0))
             meta.f1 = float(f1_score(y, y_pred, zero_division=0))
@@ -141,26 +155,28 @@ class SCPMTrainer:
                 meta.roc_auc = None
 
             logger.info(
-                "SCPM_EVAL user=%s n=%d acc=%.3f baseline=%.3f f1=%.3f",
-                user_id, n, meta.accuracy, meta.baseline_accuracy, meta.f1,
+                "SCPM_EVAL user=%s n=%d folds=%d acc=%.3f baseline=%.3f f1=%.3f",
+                user_id, n, k, meta.accuracy, meta.baseline_accuracy, meta.f1,
             )
         else:
-            # Dataset too small for meaningful split — report honestly
+            # Dataset too small or minority class < 2 folds — report None honestly
             meta.accuracy = None
-            meta.baseline_accuracy = float(max(n_pos, n_neg) / n)
             meta.precision = None
             meta.recall = None
             meta.f1 = None
             meta.roc_auc = None
             logger.info(
-                "SCPM_EVAL_SKIP user=%s n=%d — too small for meaningful evaluation",
-                user_id, n,
+                "SCPM_EVAL_SKIP user=%s n=%d min_class=%d — metrics unavailable",
+                user_id, n, min_class,
             )
 
-        # ---- 7. Final fit on all data ----
+        # ---- 5. Final fit on all data AFTER unbiased CV evaluation ----
+        scaler = StandardScaler()
+        X_scaled = scaler.fit_transform(X)
+        lr = _make_lr()
         lr.fit(X_scaled, y)
 
-        # ---- 8. Store coefficients ----
+        # ---- 6. Store serialisable parameters ----
         meta.coefficients = lr.coef_[0].tolist()
         meta.intercept = float(lr.intercept_[0])
         meta.feature_names = list(FEATURE_NAMES)
@@ -179,10 +195,7 @@ class SCPMTrainer:
         return meta
 
     def get_feature_importances(self, meta: ModelMetadata) -> list[dict]:
-        """
-        Return sorted list of (feature_name, coefficient) pairs.
-        Coefficients represent log-odds — positive means more likely to accept.
-        """
+        """Return sorted list of (feature_name, coefficient) pairs."""
         if not meta.coefficients or not meta.feature_names:
             return []
         pairs = sorted(

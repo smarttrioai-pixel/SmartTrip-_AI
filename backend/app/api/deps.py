@@ -159,8 +159,14 @@ def get_memory_engine(
     memory_repo: Annotated[MemoryRepository, Depends(get_memory_repository)],
     chat_repo: Annotated[ChatRepository, Depends(get_chat_repository)],
     scpm_repo: Annotated[SCPMRepository, Depends(get_scpm_repository)],
+    trip_repo: Annotated[TripRepository, Depends(get_trip_repository)],
 ) -> MemoryEngine:
-    return MemoryEngine(memory_repo, chat_repo, scpm_repository=scpm_repo)
+    return MemoryEngine(
+        memory_repo,
+        chat_repo,
+        scpm_repository=scpm_repo,
+        trip_repository=trip_repo,
+    )
 
 
 def get_user_profile_engine(
@@ -291,6 +297,7 @@ def get_alternatives_service(
     recommendation_engine: Annotated[RecommendationEngine, Depends(get_recommendation_engine)],
     memory_engine: Annotated[MemoryEngine, Depends(get_memory_engine)],
     llm_service: Annotated[LLMService, Depends(get_llm_service)],
+    scpm_repo: Annotated[SCPMRepository, Depends(get_scpm_repository)],
 ) -> 'AlternativeRecommendationService':
     from app.services.alternatives_service import AlternativeRecommendationService
     return AlternativeRecommendationService(
@@ -298,6 +305,7 @@ def get_alternatives_service(
         recommendation_engine,
         memory_engine,
         llm_service,
+        scpm_repository=scpm_repo,
     )
 
 

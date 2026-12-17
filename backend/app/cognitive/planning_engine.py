@@ -1759,6 +1759,50 @@ class PlanningEngine:
         )
         build_budgeted = getattr(self._remap, "build_budgeted_planning_prompt", None)
 
+        # Load SCPM model metadata early so active ML predictions can re-rank
+        # discovered candidates BEFORE staged prompt selection as well as Stage 9.
+        preloaded_scpm_meta = None
+        if self._scpm_repository is not None:
+            try:
+                preloaded_scpm_meta = await self._scpm_repository.get_model_metadata(user_id)
+            except Exception as exc:
+                logger.warning("SCPM_META_PRELOAD_FAIL user=%s error=%s", user_id, exc)
+
+        if preloaded_scpm_meta is not None and getattr(preloaded_scpm_meta, "is_active", False):
+            try:
+                from app.cognitive.scpm.predictor import SCPMPredictor
+
+                scpm_predictor = SCPMPredictor()
+                bw = (memory_context.feature_weights if memory_context is not None else None) or {}
+                d_budget_hint = request.budget / max(num_days, 1)
+                for pool_attr in ("candidate_attractions", "candidate_restaurants"):
+                    pool = getattr(planning_ctx, pool_attr, None)
+                    if not isinstance(pool, list) or len(pool) < 2:
+                        continue
+                    for cand in pool:
+                        if not isinstance(cand, dict):
+                            continue
+                        pred = scpm_predictor.predict(
+                            preloaded_scpm_meta,
+                            category=str(cand.get("category") or ("meal" if pool_attr == "candidate_restaurants" else "attraction")),
+                            estimated_cost=cand.get("estimated_cost"),
+                            daily_budget_hint=d_budget_hint,
+                            weather_score=0.5,
+                            opening_hrs_score=0.75,
+                            context_composite=0.5,
+                            budget_sensitivity=bw.get("budget_sensitivity", 0.0),
+                            crowd_aversion=bw.get("crowd_aversion", 0.0),
+                            novelty_seeking=bw.get("novelty_seeking", 0.0),
+                            distance_tolerance=bw.get("distance_tolerance", 0.0),
+                            pace_preference=bw.get("pace_preference", 0.0),
+                        )
+                        cand["_scpm_probability"] = pred.probability
+                        base_rank = float(cand.get("tourism_score") or cand.get("rank_score") or 50.0)
+                        cand["_scpm_blended_rank"] = round(0.80 * base_rank + 0.20 * (pred.probability * 100.0), 3)
+                    pool.sort(key=lambda c: float(c.get("_scpm_blended_rank") or 0.0), reverse=True)
+            except Exception as scpm_rank_exc:
+                logger.warning("SCPM_CANDIDATE_RERANK_FAIL user=%s error=%s", user_id, scpm_rank_exc)
+
         used_staged_pipeline = False
         candidate_aliases: dict = {}
 
@@ -3142,9 +3186,9 @@ class PlanningEngine:
         if memory_context is not None:
             behavioral_weights = memory_context.feature_weights or {}
 
-        # Load SCPM model metadata for this user
-        scpm_metadata = None
-        if self._scpm_repository is not None:
+        # Reuse preloaded SCPM model metadata (fallback to repository if Stage 1 skipped preload)
+        scpm_metadata = preloaded_scpm_meta
+        if scpm_metadata is None and self._scpm_repository is not None:
             try:
                 scpm_metadata = await self._scpm_repository.get_model_metadata(user_id)
             except Exception as exc:

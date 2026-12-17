@@ -23,11 +23,13 @@ class AlternativeRecommendationService:
         recommendation_engine: RecommendationEngine,
         memory_engine: MemoryEngine,
         llm_service: LLMService,
+        scpm_repository=None,
     ) -> None:
         self._place_enrichment = place_enrichment_service
         self._recommendation = recommendation_engine
         self._memory = memory_engine
         self._llm = llm_service
+        self._scpm = scpm_repository
 
     async def get_alternatives(
         self,
@@ -208,19 +210,26 @@ class AlternativeRecommendationService:
             except Exception:
                 weights = {}
 
-            # 6. Score using RecommendationEngine
+            scpm_meta = None
+            if self._scpm is not None:
+                try:
+                    scpm_meta = await self._scpm.get_model_metadata(user_id)
+                except Exception:
+                    scpm_meta = None
+
+            # 6. Score using RecommendationEngine (with SCPM when active)
             daily_budget = float(trip.get("budget", 100)) / max(1, len(trip.get("days", [])))
-            # RecommendationEngine expects preferences object, create mock
             from app.models.user import UserPreferences
             prefs = UserPreferences(interests=[])
-            
+
             scored = await self._recommendation.score_and_rank(
                 activities=unique_cands,
                 preferences=prefs,
                 daily_budget_hint=daily_budget,
                 destination_lat=lat,
                 destination_lon=lon,
-                feature_weights=weights
+                feature_weights=weights,
+                scpm_metadata=scpm_meta,
             )
 
             # 7. Take top `limit` candidates

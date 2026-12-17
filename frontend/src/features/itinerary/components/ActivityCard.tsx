@@ -210,6 +210,9 @@ export function ActivityCard({
       activityTitle: activity.title,
       activityCategory: activity.category ?? "other",
       eventType: "accept",
+      estimatedCost: activity.estimatedCost ?? null,
+      weatherScore: activity.explanation?.weatherMatch ?? null,
+      contextComposite: activity.explanation?.contextScore ?? null,
     });
   };
 
@@ -220,6 +223,9 @@ export function ActivityCard({
       activityCategory: activity.category ?? "other",
       eventType: "reject",
       rejectionReason: reason,
+      estimatedCost: activity.estimatedCost ?? null,
+      weatherScore: activity.explanation?.weatherMatch ?? null,
+      contextComposite: activity.explanation?.contextScore ?? null,
     });
   };
 

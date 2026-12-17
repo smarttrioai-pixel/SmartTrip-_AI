@@ -194,10 +194,12 @@ class MemoryEngine:
         memory_repository: MemoryRepository,
         chat_repository: ChatRepository,
         scpm_repository=None,   # SCPMRepository | None — optional, injected by deps.py
+        trip_repository=None,   # TripRepository | None — optional, enables grounded cost/context lookup
     ) -> None:
         self._memory = memory_repository
         self._chats = chat_repository
         self._scpm = scpm_repository   # None = SCPM disabled for this request
+        self._trips = trip_repository
 
     async def get_context(self, user_id: str, current_request_text: str, *, chat_id: str | None = None) -> MemoryContext:
         longterm = await self._memory.get_longterm(user_id)
@@ -346,26 +348,70 @@ class MemoryEngine:
         context_composite: float | None,
     ) -> None:
         """
-        Write one SCPMTrainingRecord to Firestore and potentially trigger retraining.
+        Write one deduplicated SCPMTrainingRecord to Firestore and potentially trigger retraining.
 
-        Behavioral weights are loaded AFTER the event (they've just been updated
-        by record_event above). This is intentional — we want the model to train
-        on the most up-to-date user profile state at the time of each feedback.
+        When `estimated_cost`, `daily_budget_hint`, `weather_score`, or `context_composite`
+        are omitted by the caller, attempts a ground-truth lookup on the stored Trip/activity
+        (never fabricating unknown costs). Missing values remain `None` rather than silent `0.0`.
         """
+        import hashlib
+        import math
+
         try:
+            # Look up genuine activity/trip metrics if omitted by caller
+            if self._trips is not None and trip_id and (
+                estimated_cost is None
+                or daily_budget_hint is None
+                or weather_score is None
+                or context_composite is None
+            ):
+                try:
+                    trip = await self._trips.get_by_id(trip_id)
+                    if trip is not None and getattr(trip, "user_id", None) == user_id:
+                        days = getattr(trip, "days", None) or []
+                        t_budget = getattr(trip, "budget", None)
+                        if daily_budget_hint is None and t_budget is not None and float(t_budget) > 0 and days:
+                            daily_budget_hint = round(float(t_budget) / max(len(days), 1), 2)
+
+                        norm_target = (activity_title or "").strip().lower()
+                        for d in days:
+                            for act in (d.get("activities") or []):
+                                if str(act.get("title") or "").strip().lower() == norm_target:
+                                    if estimated_cost is None and act.get("estimated_cost") is not None:
+                                        c_val = float(act["estimated_cost"])
+                                        if math.isfinite(c_val) and c_val >= 0:
+                                            estimated_cost = c_val
+                                    expl = act.get("explanation") or {}
+                                    if isinstance(expl, dict):
+                                        if weather_score is None and expl.get("weather_match") is not None:
+                                            weather_score = float(expl["weather_match"])
+                                        if context_composite is None and expl.get("context_score") is not None:
+                                            context_composite = float(expl["context_score"])
+                                    break
+                except Exception as trip_exc:
+                    logger.debug("SCPM trip context lookup skipped trip=%s: %s", trip_id, trip_exc)
+
             behavioral = await self._memory.get_behavioral(user_id)
             weights = behavioral.feature_weights
 
+            clean_trip = (trip_id or "").strip()
+            clean_title = (activity_title or "").strip()
+            record_kwargs: dict = {}
+            if clean_trip and clean_title:
+                dedup_key = f"{clean_trip}:{clean_title.lower()}"
+                record_kwargs["id"] = hashlib.sha256(dedup_key.encode("utf-8")).hexdigest()[:24]
+
             record = SCPMTrainingRecord(
+                **record_kwargs,
                 user_id=user_id,
                 trip_id=trip_id,
                 activity_title=activity_title,
                 category=activity_category,
-                estimated_cost=estimated_cost or 0.0,
-                daily_budget_hint=daily_budget_hint or 0.0,
-                weather_score=weather_score if weather_score is not None else 0.5,
-                opening_hrs_score=opening_hrs_score if opening_hrs_score is not None else 0.75,
-                context_composite=context_composite if context_composite is not None else 0.5,
+                estimated_cost=float(estimated_cost) if estimated_cost is not None else None,
+                daily_budget_hint=float(daily_budget_hint) if daily_budget_hint is not None else None,
+                weather_score=float(weather_score) if weather_score is not None else 0.5,
+                opening_hrs_score=float(opening_hrs_score) if opening_hrs_score is not None else 0.75,
+                context_composite=float(context_composite) if context_composite is not None else 0.5,
                 budget_sensitivity=weights.get("budget_sensitivity", 0.0),
                 crowd_aversion=weights.get("crowd_aversion", 0.0),
                 novelty_seeking=weights.get("novelty_seeking", 0.0),
@@ -375,12 +421,14 @@ class MemoryEngine:
                 event_type=event_type,
                 rejection_reason=rejection_reason,
             )
-            await self._scpm.add_training_record(record)
+            added_result = await self._scpm.add_training_record(record)
+            is_new_record = True if added_result is None else bool(added_result)
 
-            # Auto-trigger retraining when threshold is met
-            new_count = await self._scpm.increment_records_since_train(user_id)
-            if new_count >= SCPM_RETRAIN_THRESHOLD:
-                await self._auto_retrain(user_id)
+            # Auto-trigger retraining only when new unique feedback events accumulate
+            if is_new_record:
+                new_count = await self._scpm.increment_records_since_train(user_id)
+                if new_count >= SCPM_RETRAIN_THRESHOLD:
+                    await self._auto_retrain(user_id)
 
         except Exception as exc:
             # SCPM record failures must never crash the feedback endpoint
