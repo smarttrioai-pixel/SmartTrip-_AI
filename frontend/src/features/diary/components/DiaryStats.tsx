@@ -1,67 +1,62 @@
-import React from 'react';
-import { MapPin, Image as ImageIcon, DollarSign, CalendarDays } from 'lucide-react';
-import type { DiaryEntry } from '../domain/types';
+import React from "react";
+import { BookText, CalendarDays, Image as ImageIcon, MapPin } from "lucide-react";
+import type { DiaryEntry, DiaryTripOption } from "../domain/types";
 
 interface DiaryStatsProps {
+  trip: DiaryTripOption;
   entries: DiaryEntry[];
 }
 
-export function DiaryStats({ entries }: DiaryStatsProps) {
-  const totalDays = entries.length;
-  
-  const totalPlaces = entries.reduce((acc, entry) => acc + (entry.places_visited?.length || 0), 0);
-  const totalPhotos = entries.reduce((acc, entry) => acc + (entry.photos?.length || 0), 0);
-  
-  // For simplicity, summing up all expenses ignoring currency. In a real app, we'd group by currency.
-  // We'll just show the primary currency of the first expense found, or USD.
-  let primaryCurrency = 'USD';
-  let totalExpenses = 0;
-  
-  entries.forEach(entry => {
-    entry.expenses?.forEach(expense => {
-      if (totalExpenses === 0) {
-        primaryCurrency = expense.currency;
-      }
-      if (expense.currency === primaryCurrency) {
-        totalExpenses += expense.amount;
-      }
+export function DiaryStats({ trip, entries }: DiaryStatsProps) {
+  const entryCount = entries.length;
+
+  const uniquePlaces = new Set<string>();
+  let totalPhotos = 0;
+  entries.forEach((e) => {
+    if (e.place_name && e.place_name.trim()) {
+      uniquePlaces.add(e.place_name.trim().toLowerCase());
+    }
+    e.places_visited?.forEach((p) => {
+      if (p && p.trim()) uniquePlaces.add(p.trim().toLowerCase());
     });
+    totalPhotos += e.photos?.length || 0;
   });
 
   return (
-    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-      <div className="bg-white dark:bg-ink-900 p-4 rounded-2xl border border-ink-100 dark:border-ink-700 flex flex-col gap-1">
-        <div className="flex items-center gap-2 text-ink-500 mb-1">
-          <CalendarDays className="h-4 w-4" />
-          <span className="text-xs font-semibold uppercase tracking-wider">Days Logged</span>
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+        <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-emerald-700">
+          <CalendarDays className="h-3.5 w-3.5" />
+          <span>Destination &amp; Dates</span>
         </div>
-        <p className="text-2xl font-bold text-ink-900 dark:text-white">{totalDays}</p>
-      </div>
-
-      <div className="bg-white dark:bg-ink-900 p-4 rounded-2xl border border-ink-100 dark:border-ink-700 flex flex-col gap-1">
-        <div className="flex items-center gap-2 text-ink-500 mb-1">
-          <MapPin className="h-4 w-4" />
-          <span className="text-xs font-semibold uppercase tracking-wider">Places Explored</span>
-        </div>
-        <p className="text-2xl font-bold text-ink-900 dark:text-white">{totalPlaces}</p>
-      </div>
-
-      <div className="bg-white dark:bg-ink-900 p-4 rounded-2xl border border-ink-100 dark:border-ink-700 flex flex-col gap-1">
-        <div className="flex items-center gap-2 text-ink-500 mb-1">
-          <ImageIcon className="h-4 w-4" />
-          <span className="text-xs font-semibold uppercase tracking-wider">Photos Taken</span>
-        </div>
-        <p className="text-2xl font-bold text-ink-900 dark:text-white">{totalPhotos}</p>
-      </div>
-
-      <div className="bg-white dark:bg-ink-900 p-4 rounded-2xl border border-ink-100 dark:border-ink-700 flex flex-col gap-1">
-        <div className="flex items-center gap-2 text-ink-500 mb-1">
-          <DollarSign className="h-4 w-4" />
-          <span className="text-xs font-semibold uppercase tracking-wider">Total Spent</span>
-        </div>
-        <p className="text-2xl font-bold text-ink-900 dark:text-white">
-          {totalExpenses > 0 ? `${totalExpenses.toFixed(0)} ${primaryCurrency}` : '0'}
+        <p className="mt-1.5 truncate text-sm font-bold text-slate-900">{trip.destination}</p>
+        <p className="mt-0.5 text-xs text-slate-500">
+          {trip.start_date} → {trip.end_date}
         </p>
+      </div>
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+        <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+          <BookText className="h-3.5 w-3.5 text-emerald-600" />
+          <span>Diary Entries</span>
+        </div>
+        <p className="mt-1.5 text-2xl font-bold text-slate-900">{entryCount}</p>
+      </div>
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+        <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+          <MapPin className="h-3.5 w-3.5 text-emerald-600" />
+          <span>Places Visited</span>
+        </div>
+        <p className="mt-1.5 text-2xl font-bold text-slate-900">{uniquePlaces.size}</p>
+      </div>
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+        <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+          <ImageIcon className="h-3.5 w-3.5 text-emerald-600" />
+          <span>Photos Uploaded</span>
+        </div>
+        <p className="mt-1.5 text-2xl font-bold text-slate-900">{totalPhotos}</p>
       </div>
     </div>
   );

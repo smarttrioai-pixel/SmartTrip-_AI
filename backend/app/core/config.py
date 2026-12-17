@@ -64,6 +64,11 @@ class Settings(BaseSettings):
         description="Firebase Service Account JSON",
     )
 
+    FIREBASE_STORAGE_BUCKET: str | None = Field(
+        default=None,
+        description="Optional Firebase Cloud Storage bucket name for diary photo uploads.",
+    )
+
     # ------------------------------------------------------------------
     # Redis
     # ------------------------------------------------------------------
