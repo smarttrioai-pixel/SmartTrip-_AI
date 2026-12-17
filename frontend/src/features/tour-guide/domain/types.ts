@@ -3,6 +3,8 @@ import type { LandmarkAnalysisResult } from "@/features/explore/data/exploreApi"
 
 export type GuidePhase = "welcome" | "walkthrough" | "finished";
 
+export type TourGuideExpression = "idle" | "speaking" | "greeting" | "listening";
+
 export interface GuideMessage {
   id: string;
   role: "guide" | "user";

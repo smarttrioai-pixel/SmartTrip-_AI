@@ -9,11 +9,17 @@ const SUGGESTIONS = ["Local food", "History", "Safety", "Best photo spots"];
 
 interface GuideInputBarProps {
   onAsk: (question: string) => void;
+  onListeningChange?: (listening: boolean) => void;
   isLoading?: boolean;
   disabled?: boolean;
 }
 
-export function GuideInputBar({ onAsk, isLoading, disabled }: GuideInputBarProps) {
+export function GuideInputBar({
+  onAsk,
+  onListeningChange,
+  isLoading,
+  disabled,
+}: GuideInputBarProps) {
   const [question, setQuestion] = useState("");
 
   const submit = () => {
@@ -21,6 +27,7 @@ export function GuideInputBar({ onAsk, isLoading, disabled }: GuideInputBarProps
     if (!trimmed || disabled) return;
     onAsk(trimmed);
     setQuestion("");
+    onListeningChange?.(false);
   };
 
   return (
@@ -29,7 +36,15 @@ export function GuideInputBar({ onAsk, isLoading, disabled }: GuideInputBarProps
         <input
           type="text"
           value={question}
-          onChange={(e) => setQuestion(e.target.value)}
+          onChange={(e) => {
+            const val = e.target.value;
+            setQuestion(val);
+            onListeningChange?.(val.trim().length > 0);
+          }}
+          onFocus={() => onListeningChange?.(true)}
+          onBlur={() => {
+            if (!question.trim()) onListeningChange?.(false);
+          }}
           onKeyDown={(e) => e.key === "Enter" && submit()}
           placeholder="Type your question…"
           disabled={disabled || isLoading}

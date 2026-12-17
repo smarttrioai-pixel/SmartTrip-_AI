@@ -16,3 +16,67 @@
     @apply border-ink-100 dark:border-ink-700;
   }
 }
+
+@keyframes avatar-idle-breathe {
+  0%, 100% {
+    transform: translateY(0px) scale(1);
+  }
+  50% {
+    transform: translateY(-2px) scale(1.004);
+  }
+}
+
+@keyframes avatar-greet-sway {
+  0%, 100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  35% {
+    transform: translateY(-3px) rotate(-1deg);
+  }
+  70% {
+    transform: translateY(-1px) rotate(0.8deg);
+  }
+}
+
+@keyframes avatar-speak-cadence {
+  0%, 100% {
+    transform: translateY(0px) scale(1);
+  }
+  25% {
+    transform: translateY(-2.5px) scale(1.012);
+  }
+  50% {
+    transform: translateY(0px) scale(1.004);
+  }
+  75% {
+    transform: translateY(-1.5px) scale(1.01);
+  }
+}
+
+.avatar-state-idle {
+  animation: avatar-idle-breathe 4.5s ease-in-out infinite;
+}
+
+.avatar-state-greeting {
+  animation: avatar-greet-sway 3.2s ease-in-out infinite;
+}
+
+.avatar-state-speaking {
+  animation: avatar-speak-cadence 1.1s ease-in-out infinite;
+}
+
+.avatar-state-listening {
+  transform: translateY(-2px) scale(1.02) rotate(-1deg);
+  transition: transform 240ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .avatar-state-idle,
+  .avatar-state-greeting,
+  .avatar-state-speaking {
+    animation: none;
+  }
+  .avatar-state-listening {
+    transform: none;
+  }
+}

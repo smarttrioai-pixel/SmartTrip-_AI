@@ -21,6 +21,7 @@ export default function TourGuidePage() {
   const { data: savedTrips, isLoading: tripsLoading } = useTrips(true);
   const [selectedTripId, setSelectedTripId] = useState<string | null>(null);
   const [isAsking, setIsAsking] = useState(false);
+  const [isTypingQuestion, setIsTypingQuestion] = useState(false);
 
   useEffect(() => {
     const firstTrip = savedTrips?.[0];
@@ -134,12 +135,16 @@ export default function TourGuidePage() {
               subtitle={guide.speech.subtitle}
               isSpeaking={guide.speech.isSpeaking}
               isPaused={guide.speech.isPaused}
+              isListening={isAsking || isTypingQuestion}
+              isGreeting={guide.phase === "welcome" && !guide.hasAudioPlayed}
+              onPlay={guide.playCurrentNarration}
               onTogglePause={guide.speech.togglePause}
               onStopSpeech={guide.speech.stop}
               onOpenCamera={() => guide.setCameraOpen(true)}
             />
             <GuideInputBar
               onAsk={handleAsk}
+              onListeningChange={setIsTypingQuestion}
               isLoading={isAsking}
               disabled={!activeTrip}
             />

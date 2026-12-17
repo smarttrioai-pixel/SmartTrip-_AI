@@ -8,13 +8,15 @@ export function useSpeechGuide() {
   const [subtitle, setSubtitle] = useState("");
   const onEndRef = useRef<(() => void) | null>(null);
 
-  const stop = useCallback(() => {
+  const stop = useCallback((clearSubtitle = false) => {
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
     setIsSpeaking(false);
     setIsPaused(false);
-    setSubtitle("");
+    if (clearSubtitle) {
+      setSubtitle("");
+    }
     onEndRef.current = null;
   }, []);
 

@@ -31,6 +31,7 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
   const [showFullItinerary, setShowFullItinerary] = useState(false);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [hasGreeted, setHasGreeted] = useState(false);
+  const [hasAudioPlayed, setHasAudioPlayed] = useState(false);
 
   useEffect(() => {
     setPhase("welcome");
@@ -40,19 +41,31 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
     setShowFullItinerary(false);
     setCameraOpen(false);
     setHasGreeted(false);
-    speech.stop();
+    setHasAudioPlayed(false);
+    speech.stop(true);
   }, [trip?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const dayPlan = trip?.days[0];
   const activities = dayPlan?.activities ?? [];
 
+  // Show the welcome narration text & message without auto-playing audio on page open.
   const greet = useCallback(() => {
     if (!trip || hasGreeted) return;
     const welcome = buildWelcomeMessage(userName, trip);
     setMessages((prev) => addMessage(prev, "guide", welcome));
-    speech.speak(welcome);
+    speech.setSubtitle(welcome);
     setHasGreeted(true);
   }, [trip, userName, hasGreeted, speech]);
+
+  const playCurrentNarration = useCallback(() => {
+    const textToSpeak =
+      speech.subtitle ||
+      [...messages].reverse().find((m) => m.role === "guide")?.text ||
+      (trip ? buildWelcomeMessage(userName, trip) : "");
+    if (!textToSpeak) return;
+    setHasAudioPlayed(true);
+    speech.speak(textToSpeak);
+  }, [speech, messages, trip, userName]);
 
   const startWalkthrough = useCallback(() => {
     if (!trip || !dayPlan) return;
@@ -60,6 +73,7 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
     setPhase("walkthrough");
     setActivityIndex(0);
     setShowFullItinerary(false);
+    setHasAudioPlayed(true);
 
     const overview = buildDayOverview(trip, dayPlan.dayNumber);
     setMessages((prev) => addMessage(prev, "guide", overview));
@@ -80,6 +94,7 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
       if (!activity) return;
 
       setActivityIndex(index);
+      setHasAudioPlayed(true);
       const narration = buildActivityNarration(activity, index, activities.length);
       setMessages((prev) => addMessage(prev, "guide", narration));
       speech.speak(narration);
@@ -91,6 +106,7 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
     const next = activityIndex + 1;
     if (next >= activities.length) {
       setPhase("finished");
+      setHasAudioPlayed(true);
       const done =
         "That's your full Day 1 plan! Tap 'Identify what I'm seeing' anytime to learn about landmarks around you, or ask me anything below.";
       setMessages((prev) => addMessage(prev, "guide", done));
@@ -103,6 +119,7 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
   const handleLandmarkIdentified = useCallback(
     (result: LandmarkAnalysisResult) => {
       setIdentifiedLandmark(result);
+      setHasAudioPlayed(true);
       const narration = buildLandmarkNarration(
         result.landmark_name ?? "Unidentified landmark",
         result.historical_background
@@ -128,6 +145,7 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
 
       const answer = await answerHandler(landmarkName, question);
       setMessages((prev) => addMessage(prev, "guide", answer));
+      setHasAudioPlayed(true);
       speech.speak(answer);
     },
     [identifiedLandmark, activities, activityIndex, trip, speech]
@@ -139,6 +157,7 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
 
   return {
     phase,
+    hasAudioPlayed,
     activityIndex,
     messages,
     identifiedLandmark,
@@ -149,6 +168,7 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
     activities,
     speech,
     greet,
+    playCurrentNarration,
     startWalkthrough,
     narrateActivity,
     nextActivity,
