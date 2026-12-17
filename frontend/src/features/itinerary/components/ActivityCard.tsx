@@ -32,6 +32,8 @@ import {
   Brain,
   ExternalLink,
   Phone,
+  TrendingUp,
+  TrendingDown,
 } from "lucide-react";
 
 import { resolveBackendAssetUrl } from "@/core/api/apiClient";
@@ -782,6 +784,55 @@ export function ActivityCard({
                   </strong>
                 </p>
               )}
+
+              {/* SCPM ML Recommendation Explainability (only shown when genuinely applied) */}
+              {activity.explanation.personalizationSource === "SCPM" &&
+                activity.explanation.scpmProbability != null && (
+                  <div className="mt-2.5 rounded-lg border border-brand-200/70 bg-white p-2.5 dark:border-brand-800/50 dark:bg-ink-950">
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <span className="inline-flex items-center gap-1 font-semibold text-brand-700 dark:text-brand-300">
+                        <Brain className="h-3 w-3" /> SCPM ML Ranking Applied
+                      </span>
+                      {activity.explanation.scpmRankDirection === "increased" ? (
+                        <span className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300">
+                          <TrendingUp className="h-2.5 w-2.5" /> Rank Increased
+                        </span>
+                      ) : activity.explanation.scpmRankDirection === "decreased" ? (
+                        <span className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold bg-rose-50 text-rose-700 dark:bg-rose-900/30 dark:text-rose-300">
+                          <TrendingDown className="h-2.5 w-2.5" /> Rank Decreased
+                        </span>
+                      ) : (
+                        <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold bg-ink-100 text-ink-600 dark:bg-ink-800 dark:text-ink-300">
+                          Rank Unchanged
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 text-[11px]">
+                      <div>
+                        <span className="text-ink-400 block">Base Score</span>
+                        <span className="font-mono font-semibold text-ink-700 dark:text-ink-200">
+                          {activity.explanation.baseRankingScore != null
+                            ? activity.explanation.baseRankingScore.toFixed(3)
+                            : "N/A"}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-ink-400 block">SCPM Prob.</span>
+                        <span className="font-mono font-semibold text-brand-600 dark:text-brand-400">
+                          {(activity.explanation.scpmProbability * 100).toFixed(1)}%
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-ink-400 block">Final Blended</span>
+                        <span className="font-mono font-semibold text-ink-900 dark:text-white">
+                          {activity.explanation.finalRankingScore != null
+                            ? activity.explanation.finalRankingScore.toFixed(3)
+                            : "N/A"}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
               {/* Unavailable factors disclaimer */}
               {activity.explanation.unavailableFactors.length > 0 && (

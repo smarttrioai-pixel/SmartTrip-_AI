@@ -35,6 +35,11 @@ class Explanation:
     personalization_score: float
     supporting_evidence: list[str]
     unavailable_factors: list[str]
+    personalization_source: str = "heuristic"
+    scpm_probability: float | None = None
+    base_ranking_score: float | None = None
+    final_ranking_score: float | None = None
+    scpm_rank_direction: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -45,6 +50,11 @@ class Explanation:
             "context_score": round(self.context_score, 2),
             "confidence": round(self.confidence, 2),
             "personalization_score": round(self.personalization_score, 2),
+            "personalization_source": self.personalization_source,
+            "scpm_probability": self.scpm_probability,
+            "base_ranking_score": self.base_ranking_score,
+            "final_ranking_score": self.final_ranking_score,
+            "scpm_rank_direction": self.scpm_rank_direction,
             "supporting_evidence": self.supporting_evidence,
             "unavailable_factors": self.unavailable_factors,
         }
@@ -111,4 +121,9 @@ class ExplainabilityEngine:
             personalization_score=personalization_score,
             supporting_evidence=evidence,
             unavailable_factors=scored.unavailable_factors,
+            personalization_source=getattr(scored, "personalization_source", "heuristic"),
+            scpm_probability=getattr(scored, "scpm_probability", None),
+            base_ranking_score=getattr(scored, "base_ranking_score", None),
+            final_ranking_score=getattr(scored, "final_ranking_score", None),
+            scpm_rank_direction=getattr(scored, "scpm_rank_direction", None),
         )

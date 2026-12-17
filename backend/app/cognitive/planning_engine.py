@@ -1762,23 +1762,95 @@ class PlanningEngine:
         # Load SCPM model metadata early so active ML predictions can re-rank
         # discovered candidates BEFORE staged prompt selection as well as Stage 9.
         preloaded_scpm_meta = None
+        scpm_trace: dict[str, Any] = {
+            "applied": False,
+            "reason": "scpm_repository_unavailable" if self._scpm_repository is None else "not_evaluated",
+            "model_version": None,
+            "status": None,
+            "sample_count": 0,
+            "positive_count": 0,
+            "negative_count": 0,
+            "accuracy": None,
+            "baseline_accuracy": None,
+            "candidates_scored": 0,
+            "increased_count": 0,
+            "decreased_count": 0,
+            "items": [],
+        }
         if self._scpm_repository is not None:
             try:
                 preloaded_scpm_meta = await self._scpm_repository.get_model_metadata(user_id)
             except Exception as exc:
-                logger.warning("SCPM_META_PRELOAD_FAIL user=%s error=%s", user_id, exc)
+                scpm_trace["reason"] = f"metadata_load_failed:{exc}"
+                logger.warning("SCPM_META_PRELOAD_FAIL error=%s", exc)
 
-        if preloaded_scpm_meta is not None and getattr(preloaded_scpm_meta, "is_active", False):
+        if preloaded_scpm_meta is None:
+            if self._scpm_repository is not None and scpm_trace["reason"] == "not_evaluated":
+                scpm_trace["reason"] = "no_model_metadata"
+            logger.info("SCPM_MODEL_SKIPPED stage=pre_llm reason=%s", scpm_trace["reason"])
+        elif not getattr(preloaded_scpm_meta, "is_active", False):
+            scpm_trace.update({
+                "reason": (
+                    f"cold_start_inactive(status={preloaded_scpm_meta.status.value},"
+                    f"samples={preloaded_scpm_meta.sample_count})"
+                ),
+                "model_version": preloaded_scpm_meta.model_version,
+                "status": preloaded_scpm_meta.status.value,
+                "sample_count": preloaded_scpm_meta.sample_count,
+                "positive_count": preloaded_scpm_meta.positive_count,
+                "negative_count": preloaded_scpm_meta.negative_count,
+                "accuracy": preloaded_scpm_meta.accuracy,
+                "baseline_accuracy": preloaded_scpm_meta.baseline_accuracy,
+            })
+            logger.info(
+                "SCPM_MODEL_SKIPPED stage=pre_llm model_version=%s status=%s samples=%d pos=%d neg=%d reason=inactive",
+                preloaded_scpm_meta.model_version,
+                preloaded_scpm_meta.status.value,
+                preloaded_scpm_meta.sample_count,
+                preloaded_scpm_meta.positive_count,
+                preloaded_scpm_meta.negative_count,
+            )
+        else:
+            scpm_trace.update({
+                "model_version": preloaded_scpm_meta.model_version,
+                "status": preloaded_scpm_meta.status.value,
+                "sample_count": preloaded_scpm_meta.sample_count,
+                "positive_count": preloaded_scpm_meta.positive_count,
+                "negative_count": preloaded_scpm_meta.negative_count,
+                "accuracy": preloaded_scpm_meta.accuracy,
+                "baseline_accuracy": preloaded_scpm_meta.baseline_accuracy,
+            })
+            logger.info(
+                "SCPM_MODEL_LOADED stage=pre_llm model_version=%s status=%s samples=%d pos=%d neg=%d",
+                preloaded_scpm_meta.model_version,
+                preloaded_scpm_meta.status.value,
+                preloaded_scpm_meta.sample_count,
+                preloaded_scpm_meta.positive_count,
+                preloaded_scpm_meta.negative_count,
+            )
             try:
                 from app.cognitive.scpm.predictor import SCPMPredictor
 
                 scpm_predictor = SCPMPredictor()
                 bw = (memory_context.feature_weights if memory_context is not None else None) or {}
                 d_budget_hint = request.budget / max(num_days, 1)
+                trace_items: list[dict[str, Any]] = []
+                total_scored = 0
+                inc_count = 0
+                dec_count = 0
+
                 for pool_attr in ("candidate_attractions", "candidate_restaurants"):
                     pool = getattr(planning_ctx, pool_attr, None)
-                    if not isinstance(pool, list) or len(pool) < 2:
+                    if not isinstance(pool, list) or len(pool) == 0:
                         continue
+                    pool_label = "restaurant" if pool_attr == "candidate_restaurants" else "attraction"
+                    base_sorted = sorted(
+                        [c for c in pool if isinstance(c, dict)],
+                        key=lambda c: float(c.get("tourism_score") or c.get("rank_score") or 50.0),
+                        reverse=True,
+                    )
+                    base_rank_pos = {id(c): idx + 1 for idx, c in enumerate(base_sorted)}
+
                     for cand in pool:
                         if not isinstance(cand, dict):
                             continue
@@ -1796,12 +1868,79 @@ class PlanningEngine:
                             distance_tolerance=bw.get("distance_tolerance", 0.0),
                             pace_preference=bw.get("pace_preference", 0.0),
                         )
-                        cand["_scpm_probability"] = pred.probability
-                        base_rank = float(cand.get("tourism_score") or cand.get("rank_score") or 50.0)
-                        cand["_scpm_blended_rank"] = round(0.80 * base_rank + 0.20 * (pred.probability * 100.0), 3)
+                        cand["_scpm_probability"] = round(pred.probability, 4)
+                        base_rank = round(float(cand.get("tourism_score") or cand.get("rank_score") or 50.0), 3)
+                        blended = round(0.80 * base_rank + 0.20 * (pred.probability * 100.0), 3)
+                        cand["_base_ranking_score"] = base_rank
+                        cand["_scpm_blended_rank"] = blended
+
                     pool.sort(key=lambda c: float(c.get("_scpm_blended_rank") or 0.0), reverse=True)
+                    for new_idx, cand in enumerate(pool):
+                        if not isinstance(cand, dict) or "_scpm_probability" not in cand:
+                            continue
+                        rank_before = base_rank_pos.get(id(cand), new_idx + 1)
+                        rank_after = new_idx + 1
+                        base_score = float(cand.get("_base_ranking_score") or 0.0)
+                        final_score = float(cand.get("_scpm_blended_rank") or 0.0)
+                        scpm_prob = float(cand.get("_scpm_probability") or 0.5)
+                        if rank_after < rank_before:
+                            direction = "increased"
+                            inc_count += 1
+                        elif rank_after > rank_before:
+                            direction = "decreased"
+                            dec_count += 1
+                        elif final_score > base_score + 0.2:
+                            direction = "increased"
+                            inc_count += 1
+                        elif final_score < base_score - 0.2:
+                            direction = "decreased"
+                            dec_count += 1
+                        else:
+                            direction = "unchanged"
+                        cand["_scpm_rank_direction"] = direction
+                        total_scored += 1
+                        cand_name = str(cand.get("name") or cand.get("title") or "Unknown")
+                        trace_items.append({
+                            "activity_name": cand_name,
+                            "pool": pool_label,
+                            "base_score": base_score,
+                            "scpm_probability": scpm_prob,
+                            "final_blended_score": final_score,
+                            "rank_before": rank_before,
+                            "rank_after": rank_after,
+                            "direction": direction,
+                        })
+                        logger.info(
+                            "SCPM_CANDIDATE_SCORE pool=%s candidate=%r scpm_prob=%.4f base_score=%.3f final_score=%.3f rank_before=%d rank_after=%d direction=%s",
+                            pool_label,
+                            cand_name,
+                            scpm_prob,
+                            base_score,
+                            final_score,
+                            rank_before,
+                            rank_after,
+                            direction,
+                        )
+
+                scpm_trace.update({
+                    "applied": total_scored > 0,
+                    "reason": "applied" if total_scored > 0 else "no_candidates_to_score",
+                    "candidates_scored": total_scored,
+                    "increased_count": inc_count,
+                    "decreased_count": dec_count,
+                    "items": trace_items[:40],
+                })
+                logger.info(
+                    "SCPM_PRE_LLM_SUMMARY applied=%s candidates_scored=%d increased=%d decreased=%d model_version=%s",
+                    scpm_trace["applied"],
+                    total_scored,
+                    inc_count,
+                    dec_count,
+                    preloaded_scpm_meta.model_version,
+                )
             except Exception as scpm_rank_exc:
-                logger.warning("SCPM_CANDIDATE_RERANK_FAIL user=%s error=%s", user_id, scpm_rank_exc)
+                scpm_trace["reason"] = f"rerank_failed:{scpm_rank_exc}"
+                logger.warning("SCPM_CANDIDATE_RERANK_FAIL error=%s", scpm_rank_exc)
 
         used_staged_pipeline = False
         candidate_aliases: dict = {}
@@ -3114,6 +3253,7 @@ class PlanningEngine:
                 "geoapify_results": _provider_stats["geoapify"],
             },
             "rejected_slots": _rejection_reasons[:10],
+            "scpm_trace": scpm_trace,
         }
 
         # Build the backward-compatible CognitiveContext that wraps planning_ctx

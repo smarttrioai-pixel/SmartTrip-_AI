@@ -134,7 +134,35 @@ export interface CognitiveTrace {
   place_provider?: string;
   candidate_stats?: Record<string, number>;
   rejected_slots?: Array<Record<string, unknown>>;
+  scpm_trace?: ScpmTrace;
 
   // New-format: full SCIF pipeline trace (post-SCIFOrchestrator)
   scif_pipeline?: ScifPipeline;
+}
+
+export interface ScpmCandidateTraceItem {
+  activity_name: string;
+  pool: string;
+  base_score: number;
+  scpm_probability: number;
+  final_blended_score: number;
+  rank_before: number;
+  rank_after: number;
+  direction: "increased" | "decreased" | "unchanged";
+}
+
+export interface ScpmTrace {
+  applied: boolean;
+  reason: string;
+  model_version?: string | null;
+  status?: string | null;
+  sample_count?: number;
+  positive_count?: number;
+  negative_count?: number;
+  accuracy?: number | null;
+  baseline_accuracy?: number | null;
+  candidates_scored?: number;
+  increased_count?: number;
+  decreased_count?: number;
+  items?: ScpmCandidateTraceItem[];
 }

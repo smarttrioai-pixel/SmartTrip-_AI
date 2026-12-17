@@ -535,6 +535,7 @@ class CognitiveContext:
             "candidate_stats": self.provider_trace.get("candidate_stats", {}),
             "rejected_slots": self.provider_trace.get("rejected_slots", []),
             "places_diagnostics": self.provider_trace.get("diagnostics", {}),
+            "scpm_trace": self.provider_trace.get("scpm_trace", {}),
         }
         # Include the full planning context trace if available
         if self.planning_context is not None:

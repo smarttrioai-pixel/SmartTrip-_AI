@@ -62,6 +62,8 @@ async def _build_dashboard(current_user, trip_repository: TripRepository, memory
                 "baseline_accuracy": round(meta.baseline_accuracy, 4) if meta.baseline_accuracy is not None else None,
                 "f1": round(meta.f1, 4) if meta.f1 is not None else None,
                 "trained_at": meta.trained_at.isoformat() if meta.trained_at else None,
+                "model_version": meta.model_version,
+                "records_since_last_train": meta.records_since_last_train,
                 "personalization_source": "SCPM (trained ML model)" if meta.is_active else "heuristic (cold-start)",
             }
         except Exception:

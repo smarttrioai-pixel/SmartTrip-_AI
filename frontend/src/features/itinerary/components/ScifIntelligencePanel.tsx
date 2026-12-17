@@ -14,6 +14,8 @@ import {
   AlertCircle,
   Info,
   Zap,
+  TrendingUp,
+  TrendingDown,
 } from "lucide-react";
 
 import type { CognitiveTrace } from "@/features/itinerary/domain/scif-types";
@@ -33,16 +35,19 @@ export function ScifIntelligencePanel({
   const [isExpanded, setIsExpanded] = useState(false);
   const [showAllStages, setShowAllStages] = useState(false);
   const [showAllConstraints, setShowAllConstraints] = useState(false);
+  const [showAllScpmItems, setShowAllScpmItems] = useState(false);
 
   if (!cognitiveTrace) return null;
 
   const pipeline = cognitiveTrace.scif_pipeline;
+  const scpmTrace = cognitiveTrace.scpm_trace;
 
   // Determine whether we have new-format or old-format trace
   const hasNewFormat = !!pipeline;
   const hasOldFormat = !pipeline && cognitiveTrace.scif_decisions !== undefined;
+  const hasScpmTrace = !!scpmTrace;
 
-  if (!hasNewFormat && !hasOldFormat) return null;
+  if (!hasNewFormat && !hasOldFormat && !hasScpmTrace) return null;
 
   const allConstraints = [
     ...(pipeline?.weather_constraints ?? []),
@@ -368,6 +373,101 @@ export function ScifIntelligencePanel({
                     ? "Show less"
                     : `Show ${stages.length - 6} more stages`}
                 </button>
+              )}
+            </Section>
+          )}
+
+          {/* ── SCPM Candidate Ranking Explainability ────────── */}
+          {scpmTrace && (
+            <Section icon={Brain} title="SCPM Candidate Ranking" color="purple">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ink-100 bg-white p-3 text-xs dark:border-ink-700 dark:bg-ink-900">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Badge color={scpmTrace.applied ? "green" : "amber"}>
+                    {scpmTrace.applied ? "SCPM Applied" : "SCPM Skipped"}
+                  </Badge>
+                  {scpmTrace.model_version && (
+                    <span className="font-mono text-[11px] text-ink-500 dark:text-ink-400">
+                      {scpmTrace.model_version}
+                    </span>
+                  )}
+                  {(scpmTrace.sample_count ?? 0) > 0 && (
+                    <span className="text-ink-500 dark:text-ink-400">
+                      ({scpmTrace.sample_count} samples · {scpmTrace.positive_count ?? 0}+ /{" "}
+                      {scpmTrace.negative_count ?? 0}−)
+                    </span>
+                  )}
+                </div>
+                {scpmTrace.applied ? (
+                  <span className="text-ink-600 dark:text-ink-300 font-medium">
+                    {scpmTrace.candidates_scored ?? 0} candidates · {scpmTrace.increased_count ?? 0} boosted ·{" "}
+                    {scpmTrace.decreased_count ?? 0} lowered
+                  </span>
+                ) : (
+                  <span className="text-ink-500 dark:text-ink-400">{scpmTrace.reason}</span>
+                )}
+              </div>
+
+              {scpmTrace.applied && (scpmTrace.items?.length ?? 0) > 0 && (
+                <div className="mt-2 flex flex-col gap-1.5">
+                  <div className="overflow-x-auto rounded-xl border border-ink-100 dark:border-ink-700">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-ink-50 dark:bg-ink-800/70 text-[10px] uppercase tracking-wide text-ink-500 dark:text-ink-400">
+                        <tr>
+                          <th className="px-3 py-2">Candidate</th>
+                          <th className="px-2 py-2 text-right">Base</th>
+                          <th className="px-2 py-2 text-right">SCPM Prob</th>
+                          <th className="px-2 py-2 text-right">Final</th>
+                          <th className="px-3 py-2 text-right">Impact</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-ink-100 dark:divide-ink-800 bg-white dark:bg-ink-900">
+                        {(showAllScpmItems
+                          ? scpmTrace.items ?? []
+                          : (scpmTrace.items ?? []).slice(0, 6)
+                        ).map((item, idx) => (
+                          <tr key={`${item.activity_name}-${idx}`}>
+                            <td className="px-3 py-2 font-medium text-ink-800 dark:text-ink-200 max-w-[180px] truncate">
+                              {item.activity_name}
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono text-ink-500">
+                              {item.base_score.toFixed(1)}
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono text-brand-600 dark:text-brand-400">
+                              {(item.scpm_probability * 100).toFixed(1)}%
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono font-semibold text-ink-900 dark:text-white">
+                              {item.final_blended_score.toFixed(1)}
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              {item.direction === "increased" ? (
+                                <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                  <TrendingUp className="h-3 w-3" /> Increased
+                                </span>
+                              ) : item.direction === "decreased" ? (
+                                <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                                  <TrendingDown className="h-3 w-3" /> Decreased
+                                </span>
+                              ) : (
+                                <span className="text-[11px] text-ink-400">Unchanged</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  {(scpmTrace.items?.length ?? 0) > 6 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllScpmItems((v) => !v)}
+                      className="self-start text-xs font-medium text-brand-600 hover:underline"
+                    >
+                      {showAllScpmItems
+                        ? "Show top 6 candidates"
+                        : `Show all ${scpmTrace.items?.length ?? 0} scored candidates`}
+                    </button>
+                  )}
+                </div>
               )}
             </Section>
           )}

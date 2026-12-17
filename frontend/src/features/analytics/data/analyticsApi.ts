@@ -4,6 +4,7 @@ export interface SCPMModelStatus {
   available: boolean;
   active?: boolean;
   status?: string;
+  model_version?: string | null;
   sample_count?: number;
   positive_count?: number;
   negative_count?: number;
@@ -11,8 +12,24 @@ export interface SCPMModelStatus {
   baseline_accuracy?: number | null;
   f1?: number | null;
   trained_at?: string | null;
+  records_since_last_train?: number;
   personalization_source?: string;
   error?: string;
+}
+
+export interface FeatureImportanceItem {
+  feature: string;
+  coefficient: number;
+  direction: string;
+}
+
+export interface SCPMExplanationResponse {
+  active: boolean;
+  model_version?: string | null;
+  sample_count: number;
+  top_positive_features: FeatureImportanceItem[];
+  top_negative_features: FeatureImportanceItem[];
+  message: string;
 }
 
 export interface AnalyticsDashboardResult {
@@ -94,8 +111,8 @@ export const personalizationApi = {
     return data;
   },
 
-  async getExplanation() {
-    const { data } = await apiClient.get("/personalization/explanation");
+  async getExplanation(): Promise<SCPMExplanationResponse> {
+    const { data } = await apiClient.get<SCPMExplanationResponse>("/personalization/explanation");
     return data;
   },
 };

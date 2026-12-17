@@ -31,6 +31,11 @@ class ExplanationResponse(BaseModel):
     # Added Phase 4: personalization score from behavioral memory.
     # None for trips generated before this field was added (backward compatible).
     personalization_score: float | None = None
+    personalization_source: str | None = None
+    scpm_probability: float | None = None
+    base_ranking_score: float | None = None
+    final_ranking_score: float | None = None
+    scpm_rank_direction: str | None = None
     unavailable_factors: list[str] = Field(default_factory=list)
 
 

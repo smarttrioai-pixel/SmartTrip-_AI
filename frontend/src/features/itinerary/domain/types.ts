@@ -11,6 +11,11 @@ export interface Explanation {
   confidence: number;
   /** Personalization score from behavioral memory. Null on old trips. */
   personalizationScore?: number | null;
+  personalizationSource?: string | null;
+  scpmProbability?: number | null;
+  baseRankingScore?: number | null;
+  finalRankingScore?: number | null;
+  scpmRankDirection?: "increased" | "decreased" | "unchanged" | null;
   unavailableFactors: string[]; // mapped from unavailable_factors
 }
 

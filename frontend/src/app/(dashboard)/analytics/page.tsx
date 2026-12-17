@@ -2,12 +2,23 @@
 
 import { BarChart3, Download, Brain, PieChart } from "lucide-react";
 import { Button } from "@/shared/components/ui/button";
-import { useAnalyticsDashboard } from "@/features/analytics/hooks/useAnalytics";
+import {
+  useAnalyticsDashboard,
+  useSCPMExplanation,
+  useSCPMModelStatus,
+} from "@/features/analytics/hooks/useAnalytics";
 import { analyticsApi } from "@/features/analytics/data/analyticsApi";
 import { SCPMStatusCard } from "@/features/analytics/components/SCPMStatusCard";
 
 export default function AnalyticsPage() {
-  const { data: analytics, isLoading } = useAnalyticsDashboard();
+  const { data: analytics, isLoading, refetch: refetchDashboard } = useAnalyticsDashboard();
+  const { data: modelStatus, refetch: refetchModelStatus } = useSCPMModelStatus();
+  const isModelActive = modelStatus?.active ?? analytics?.personalization_model?.active ?? false;
+  const { data: scpmExplanation, refetch: refetchExplanation } = useSCPMExplanation(isModelActive);
+
+  const handleRetrainRefresh = async () => {
+    await Promise.all([refetchDashboard(), refetchModelStatus(), refetchExplanation()]);
+  };
 
   const handleExportCSV = () => {
     window.open(analyticsApi.getExportCsvUrl(), "_blank");
@@ -105,7 +116,9 @@ export default function AnalyticsPage() {
       {/* SCPM Personalization Model Card */}
       <SCPMStatusCard
         scpmStatus={analytics?.personalization_model}
-        onRetrain={() => {/* refetch analytics after retraining */}}
+        detailedStatus={modelStatus}
+        explanation={scpmExplanation}
+        onRetrain={handleRetrainRefresh}
       />
     </div>
   );

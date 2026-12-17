@@ -45,6 +45,9 @@ class ScoredActivity:
     personalization_score: float = 0.5
     personalization_source: str = "heuristic"  # "SCPM" or "heuristic"
     scpm_probability: float | None = None       # raw SCPM output (for debug/observability)
+    base_ranking_score: float | None = None     # pre-SCPM / neutral score (same scale as final)
+    final_ranking_score: float | None = None    # final blended score after SCPM
+    scpm_rank_direction: str | None = None      # "increased" | "decreased" | "unchanged"
     unavailable_factors: list[str] = field(default_factory=list)
 
 
@@ -93,12 +96,29 @@ class RecommendationEngine:
 
         # Initialise SCPM predictor once if model is active
         scpm_predictor = None
-        if scpm_metadata is not None and scpm_metadata.is_active:
+        scpm_skip_reason = None
+        if scpm_metadata is None:
+            scpm_skip_reason = "no_model_metadata"
+        elif not scpm_metadata.is_active:
+            scpm_skip_reason = f"model_inactive(status={scpm_metadata.status.value},samples={scpm_metadata.sample_count})"
+        else:
             try:
                 from app.cognitive.scpm.predictor import SCPMPredictor
                 scpm_predictor = SCPMPredictor()
+                logger.info(
+                    "SCPM_MODEL_LOADED stage=stage9 model_version=%s status=%s samples=%d pos=%d neg=%d",
+                    scpm_metadata.model_version,
+                    scpm_metadata.status.value,
+                    scpm_metadata.sample_count,
+                    scpm_metadata.positive_count,
+                    scpm_metadata.negative_count,
+                )
             except Exception as exc:
+                scpm_skip_reason = f"predictor_init_error:{exc}"
                 logger.warning("SCPM_PREDICTOR_INIT_ERROR: %s", exc)
+
+        scpm_applied_count = 0
+        scpm_skipped_count = 0
 
         for activity in activities:
             if prefetched_weather is not None:
@@ -111,6 +131,15 @@ class RecommendationEngine:
                 )
             b_match = self._score_budget_fit(activity, daily_budget_hint)
             i_match = self._score_interest_match(activity, preferences.interests)
+
+            # Baseline composite using neutral personalization (0.5) to isolate SCPM contribution
+            base_composite = round(
+                0.30 * b_match
+                + 0.30 * i_match
+                + 0.25 * context.composite
+                + 0.15 * 0.5,
+                4,
+            )
 
             # Personalization: SCPM when active, heuristic as fallback
             p_source = "heuristic"
@@ -134,7 +163,7 @@ class RecommendationEngine:
                     if result.model_active:
                         p_score = result.probability
                         p_source = "SCPM"
-                        scpm_prob = result.probability
+                        scpm_prob = round(result.probability, 4)
                     else:
                         p_score = self._score_personalization(activity, weights, daily_budget_hint)
                 except Exception as exc:
@@ -149,8 +178,33 @@ class RecommendationEngine:
                 + 0.30 * i_match
                 + 0.25 * context.composite
                 + 0.15 * p_score,
-                2,
+                4,
             )
+
+            if p_source == "SCPM" and scpm_prob is not None:
+                scpm_applied_count += 1
+                diff = round(composite - base_composite, 4)
+                if diff > 0.002:
+                    rank_direction = "increased"
+                elif diff < -0.002:
+                    rank_direction = "decreased"
+                else:
+                    rank_direction = "unchanged"
+                base_score_out = base_composite
+                final_score_out = composite
+                logger.info(
+                    "SCPM_ACTIVITY_SCORE activity=%r scpm_prob=%.4f base_score=%.4f final_score=%.4f direction=%s",
+                    str(activity.get("title", "unknown")),
+                    scpm_prob,
+                    base_score_out,
+                    final_score_out,
+                    rank_direction,
+                )
+            else:
+                scpm_skipped_count += 1
+                rank_direction = None
+                base_score_out = base_composite
+                final_score_out = composite
 
             scored.append(
                 ScoredActivity(
@@ -158,13 +212,25 @@ class RecommendationEngine:
                     budget_match=b_match,
                     interest_match=i_match,
                     context=context,
-                    composite_score=composite,
+                    composite_score=round(composite, 2),
                     personalization_score=p_score,
                     personalization_source=p_source,
                     scpm_probability=scpm_prob,
+                    base_ranking_score=base_score_out,
+                    final_ranking_score=final_score_out,
+                    scpm_rank_direction=rank_direction,
                     unavailable_factors=["distance_match", "popularity_score"] + context.unavailable_components,
                 )
             )
+
+        logger.info(
+            "SCPM_STAGE9_SUMMARY candidates_scored=%d scpm_applied=%d scpm_skipped=%d applied=%s reason=%s",
+            len(scored),
+            scpm_applied_count,
+            scpm_skipped_count,
+            scpm_applied_count > 0,
+            scpm_skip_reason or ("applied" if scpm_applied_count > 0 else "no_activities"),
+        )
 
         scored.sort(key=lambda s: s.composite_score, reverse=True)
         return scored

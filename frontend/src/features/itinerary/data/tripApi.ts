@@ -22,6 +22,12 @@ interface ExplanationDto {
   weather_match?: number;
   context_score: number;
   confidence: number;
+  personalization_score?: number | null;
+  personalization_source?: string | null;
+  scpm_probability?: number | null;
+  base_ranking_score?: number | null;
+  final_ranking_score?: number | null;
+  scpm_rank_direction?: "increased" | "decreased" | "unchanged" | null;
   unavailable_factors?: string[];
 }
 
@@ -213,6 +219,12 @@ export function toTrip(dto: TripDto): Trip {
               weatherMatch: a.explanation.weather_match ?? 0,
               contextScore: a.explanation.context_score,
               confidence: a.explanation.confidence,
+              personalizationScore: a.explanation.personalization_score ?? null,
+              personalizationSource: a.explanation.personalization_source ?? null,
+              scpmProbability: a.explanation.scpm_probability ?? null,
+              baseRankingScore: a.explanation.base_ranking_score ?? null,
+              finalRankingScore: a.explanation.final_ranking_score ?? null,
+              scpmRankDirection: a.explanation.scpm_rank_direction ?? null,
               unavailableFactors: a.explanation.unavailable_factors ?? [],
             }
           : null,
