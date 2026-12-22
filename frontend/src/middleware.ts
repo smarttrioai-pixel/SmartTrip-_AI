@@ -1,20 +1,36 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 /**
- * Route guard. Reads the lightweight `smarttrip-session` cookie (set client-side
- * alongside the Zustand store on login/logout — see authStore's `persist`
- * config) purely as a presence check; the actual JWT stays out of the cookie
- * jar and is validated by the backend on every request.
+ * Route guard. Reads the lightweight `smarttrip-session` presence cookie (set
+ * by AuthStateListener / authStore alongside Firebase IndexedDB persistence)
+ * to protect every authenticated module consistently without storing JWTs in
+ * cookies. Client-side `DashboardAuthGuard` waits for Firebase hydration and
+ * refreshes the session cookie whenever Firebase reports an active user.
  */
-const PUBLIC_ROUTES = ["/login", "/signup", "/forgot-password"];
-const PROTECTED_PREFIXES = ["/home", "/trip-planner", "/saved-trips", "/chat", "/profile", "/memory"];
+const PUBLIC_AUTH_ROUTES = ["/login", "/signup", "/forgot-password"];
+const PROTECTED_PREFIXES = [
+  "/home",
+  "/dashboard",
+  "/trip-planner",
+  "/navigation",
+  "/tour-guide",
+  "/explore",
+  "/chat",
+  "/saved-trips",
+  "/trips",
+  "/diary",
+  "/analytics",
+  "/memory",
+  "/cognitive-memory",
+  "/profile",
+];
 
 export function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
   const hasSession = request.cookies.has("smarttrip-session");
 
   const isProtected = PROTECTED_PREFIXES.some((prefix) => pathname.startsWith(prefix));
-  const isPublicAuthRoute = PUBLIC_ROUTES.some((route) => pathname.startsWith(route));
+  const isPublicAuthRoute = PUBLIC_AUTH_ROUTES.some((route) => pathname.startsWith(route));
 
   if (isProtected && !hasSession) {
     const loginUrl = new URL("/login", request.url);
@@ -23,7 +39,15 @@ export function middleware(request: NextRequest) {
   }
 
   if (isPublicAuthRoute && hasSession) {
-    return NextResponse.redirect(new URL("/home", request.url));
+    const requestedTarget = request.nextUrl.searchParams.get("redirectTo");
+    const safeTarget =
+      requestedTarget &&
+      requestedTarget.startsWith("/") &&
+      !requestedTarget.startsWith("//") &&
+      !PUBLIC_AUTH_ROUTES.some((route) => requestedTarget.startsWith(route))
+        ? requestedTarget
+        : "/home";
+    return NextResponse.redirect(new URL(safeTarget, request.url));
   }
 
   return NextResponse.next();

@@ -3,55 +3,95 @@ import { createJSONStorage, persist } from "zustand/middleware";
 
 import type { User } from "@/features/authentication/domain/types";
 
+export type AuthStatus = "loading" | "authenticated" | "unauthenticated" | "error";
+
 /**
  * Presence-only cookie (no token material — Firebase's own SDK persistence
- * in IndexedDB is the real session store) so the edge `middleware.ts` can
- * cheaply decide whether to redirect.
+ * in IndexedDB is the real session store) so Next.js `middleware.ts` can
+ * decide whether to allow protected route navigation.
  */
-function setSessionCookie(present: boolean) {
+export function setSessionCookie(present: boolean, persistent = true) {
   if (typeof document === "undefined") return;
-  document.cookie = present
+  if (!present) {
+    document.cookie = "smarttrip-session=; path=/; max-age=0; samesite=lax";
+    return;
+  }
+  document.cookie = persistent
     ? "smarttrip-session=1; path=/; max-age=2592000; samesite=lax"
-    : "smarttrip-session=; path=/; max-age=0";
+    : "smarttrip-session=1; path=/; samesite=lax";
 }
 
 interface AuthState {
   user: User | null;
+  status: AuthStatus;
+  authError: string | null;
   isHydrated: boolean;
-  setUser: (user: User) => void;
-  clearUser: () => void;
+  rememberMe: boolean;
+  setUser: (user: User, rememberMe?: boolean) => void;
+  clearUser: (nextStatus?: "unauthenticated" | "error", errorMessage?: string | null) => void;
+  setAuthError: (message: string) => void;
+  setRememberMe: (value: boolean) => void;
   setIsHydrated: (value: boolean) => void;
 }
 
 /**
- * This store mirrors the *result* of Firebase's auth state (via
- * AuthStateListener's onIdTokenChanged subscription) — it is not itself the
- * source of truth for whether the user is logged in. `isHydrated` flips true
- * once that first `onIdTokenChanged` callback has fired, so the UI can avoid
- * a flash of "logged out" while Firebase restores the session on page load.
+ * Mirrors Firebase Auth's session state (via AuthStateListener's single root
+ * listener) across all pages and layouts without losing session state on
+ * transient backend/network errors.
  */
 export const useAuthStore = create<AuthState>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       user: null,
+      status: "loading",
+      authError: null,
       isHydrated: false,
+      rememberMe: true,
 
-      setUser: (user) => {
-        setSessionCookie(true);
-        set({ user });
+      setUser: (user, rememberMe) => {
+        const persistent = rememberMe ?? get().rememberMe;
+        setSessionCookie(true, persistent);
+        set({
+          user,
+          status: "authenticated",
+          authError: null,
+          rememberMe: persistent,
+        });
       },
 
-      clearUser: () => {
+      clearUser: (nextStatus = "unauthenticated", errorMessage = null) => {
         setSessionCookie(false);
-        set({ user: null });
+        set({
+          user: null,
+          status: nextStatus,
+          authError: errorMessage,
+        });
       },
+
+      setAuthError: (message) =>
+        set({
+          status: "error",
+          authError: message,
+        }),
+
+      setRememberMe: (value) => set({ rememberMe: value }),
 
       setIsHydrated: (value) => set({ isHydrated: value }),
     }),
     {
       name: "smarttrip-auth",
       storage: createJSONStorage(() => localStorage),
-      partialize: (state) => ({ user: state.user }),
+      partialize: (state) => ({
+        user: state.user,
+        rememberMe: state.rememberMe,
+      }),
+      onRehydrateStorage: () => (state) => {
+        // Keep middleware cookie aligned when a cached user exists on boot;
+        // AuthStateListener will confirm with Firebase IndexedDB immediately.
+        if (state?.user) {
+          setSessionCookie(true, state.rememberMe);
+        }
+      },
     }
   )
 );

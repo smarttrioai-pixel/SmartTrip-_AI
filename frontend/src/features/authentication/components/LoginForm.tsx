@@ -2,15 +2,33 @@
 
 import { zodResolver } from "@hookform/resolvers/zod";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useEffect } from "react";
 import { useForm } from "react-hook-form";
 
 import { loginSchema, type LoginFormValues } from "@/features/authentication/domain/schemas";
 import { useLogin } from "@/features/authentication/hooks/useAuth";
+import {
+  logAuthDiagnostic,
+  readRedirectTargetFromWindow,
+} from "@/features/authentication/lib/authDiagnostics";
+import { useAuthStore } from "@/features/authentication/store/authStore";
 import { Button } from "@/shared/components/ui/button";
 import { Input } from "@/shared/components/ui/input";
 
 export function LoginForm() {
+  const router = useRouter();
+  const status = useAuthStore((s) => s.status);
+  const user = useAuthStore((s) => s.user);
   const login = useLogin();
+
+  useEffect(() => {
+    if (status === "authenticated" && user) {
+      const target = readRedirectTargetFromWindow("/home");
+      logAuthDiagnostic("login_page_auto_redirect_authenticated", { target });
+      router.replace(target);
+    }
+  }, [status, user, router]);
   const {
     register,
     handleSubmit,

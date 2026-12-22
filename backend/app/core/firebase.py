@@ -6,6 +6,7 @@ awaited like the rest of the async stack.
 """
 import asyncio
 from functools import lru_cache
+import logging
 
 import firebase_admin
 from firebase_admin import auth as firebase_auth
@@ -14,6 +15,7 @@ from firebase_admin import firestore_async
 
 from app.core.config import get_settings
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
@@ -65,6 +67,14 @@ async def verify_firebase_token(id_token: str) -> dict:
     """
     get_firebase_app()
     try:
-        return await asyncio.to_thread(firebase_auth.verify_id_token, id_token)
+        try:
+            return await asyncio.to_thread(
+                firebase_auth.verify_id_token,
+                id_token,
+                clock_skew_seconds=10,
+            )
+        except TypeError:
+            return await asyncio.to_thread(firebase_auth.verify_id_token, id_token)
     except Exception as exc:  # firebase_admin raises several distinct error types
+        logger.warning("firebase_token_verification_failed error_type=%s", type(exc).__name__)
         raise InvalidFirebaseTokenError("Invalid or expired Firebase ID token") from exc

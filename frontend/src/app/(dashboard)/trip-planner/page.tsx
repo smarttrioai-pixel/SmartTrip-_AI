@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Map as MapIcon, MessageSquare, ListTodo, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 
 import { chatApi } from "@/features/chat/data/chatApi";
@@ -55,6 +55,14 @@ export default function TripPlannerPage() {
 
   const generateMutation = useGenerateItinerary();
   const isGeneratingRef = useRef(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const dest = new URLSearchParams(window.location.search).get("destination")?.trim();
+    if (dest) {
+      setDraftConfig((prev) => (prev.destination ? prev : { ...prev, destination: dest }));
+    }
+  }, []);
 
   // Lift enrichment query to workspace level so Itinerary & Map share exact coordinates
   const allActivities = useMemo(

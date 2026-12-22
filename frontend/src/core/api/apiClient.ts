@@ -1,7 +1,9 @@
 import axios, { AxiosError, type AxiosInstance, type InternalAxiosRequestConfig } from "axios";
-import { getAuth } from "firebase/auth";
+import { getAuth, signOut } from "firebase/auth";
 
 import { firebaseApp } from "@/core/config/firebase";
+import { logAuthDiagnostic } from "@/features/authentication/lib/authDiagnostics";
+import { useAuthStore } from "@/features/authentication/store/authStore";
 
 /**
  * Normalized error shape every API call rejects with, so UI code never has
@@ -51,16 +53,23 @@ export const apiClient: AxiosInstance = axios.create({
 // in the background before it expires — there is no manual refresh/retry
 // dance to implement here, unlike a hand-rolled JWT setup.
 apiClient.interceptors.request.use(async (config) => {
-  const currentUser = getAuth(firebaseApp).currentUser;
+  const firebaseAuth = getAuth(firebaseApp);
+  await firebaseAuth.authStateReady();
+  const currentUser = firebaseAuth.currentUser;
   if (currentUser) {
-    const token = await currentUser.getIdToken();
-    config.headers.Authorization = `Bearer ${token}`;
+    try {
+      const token = await currentUser.getIdToken();
+      config.headers.Authorization = `Bearer ${token}`;
+    } catch {
+      logAuthDiagnostic("token_retrieval_failed", { url: config.url ?? "unknown" });
+    }
   }
   return config;
 });
 
 interface RetryableConfig extends InternalAxiosRequestConfig {
   _retryCount?: number;
+  _retriedAuth?: boolean;
 }
 
 // --- Response interceptor: normalize errors ---
@@ -120,13 +129,69 @@ apiClient.interceptors.response.use(
   async (
     error: AxiosError<{ detail?: string | Record<string, string[]> | FastApiValidationIssue[] }>
   ) => {
+    const originalConfig = error.config as RetryableConfig | undefined;
+    const status = error.response?.status ?? 0;
+
+    if (status === 401 && originalConfig && !originalConfig._retriedAuth) {
+      const firebaseAuth = getAuth(firebaseApp);
+      const currentUser = firebaseAuth.currentUser;
+      if (currentUser) {
+        originalConfig._retriedAuth = true;
+        logAuthDiagnostic("api_401_attempting_token_refresh", {
+          url: originalConfig.url ?? "unknown",
+        });
+        try {
+          const freshToken = await currentUser.getIdToken(true);
+          originalConfig.headers.Authorization = `Bearer ${freshToken}`;
+          return await apiClient.request(originalConfig);
+        } catch (refreshError) {
+          logAuthDiagnostic("api_401_token_refresh_failed", {
+            url: originalConfig.url ?? "unknown",
+          });
+          // Only sign out if Firebase itself rejects refreshing the session token,
+          // never for transient network/5xx errors on downstream endpoints.
+          const retryStatus =
+            typeof refreshError === "object" &&
+            refreshError !== null &&
+            "response" in refreshError
+              ? ((refreshError as AxiosError).response?.status ?? 0)
+              : 0;
+          if (retryStatus === 401 || !retryStatus) {
+            const errorCode =
+              typeof refreshError === "object" &&
+              refreshError !== null &&
+              "code" in refreshError
+                ? String((refreshError as { code?: unknown }).code ?? "")
+                : "";
+            if (
+              retryStatus === 401 ||
+              errorCode.includes("user-disabled") ||
+              errorCode.includes("user-token-expired") ||
+              errorCode.includes("invalid-user-token")
+            ) {
+              await signOut(firebaseAuth).catch(() => undefined);
+              useAuthStore.getState().clearUser("unauthenticated", null);
+            }
+          }
+        }
+      } else {
+        logAuthDiagnostic("api_401_no_firebase_user", {
+          url: originalConfig.url ?? "unknown",
+        });
+      }
+    } else if (status === 403) {
+      logAuthDiagnostic("api_403_forbidden", {
+        url: originalConfig?.url ?? "unknown",
+      });
+    }
+
     const fallbackMessage =
       error.code === "ECONNABORTED" || error.message?.includes("timeout")
         ? "The request timed out. The AI is taking longer than expected — please try again."
         : "Something went wrong. Please try again.";
     const parsed = formatFastApiDetail(error.response?.data?.detail, fallbackMessage);
     const normalized: ApiError = {
-      status: error.response?.status ?? 0,
+      status,
       message: parsed.message,
       fieldErrors: parsed.fieldErrors,
     };

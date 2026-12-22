@@ -84,3 +84,28 @@ async def test_get_current_user_reuses_existing_profile(monkeypatch):
     await deps.get_current_user(credentials=creds, user_repository=repo)
 
     assert repo.created_with is None  # existing profile was reused, not recreated
+
+
+async def test_verify_firebase_token_wraps_errors_cleanly(monkeypatch):
+    import app.core.firebase as fb
+
+    monkeypatch.setattr(fb, "get_firebase_app", lambda: None)
+
+    def _fail_verify(*_args, **_kwargs):
+        raise RuntimeError("expired")
+
+    monkeypatch.setattr(fb.firebase_auth, "verify_id_token", _fail_verify)
+
+    with pytest.raises(InvalidFirebaseTokenError):
+        await fb.verify_firebase_token("fake-token")
+
+    called_kwargs = {}
+
+    def _ok_verify(token, **kwargs):
+        called_kwargs.update(kwargs)
+        return {"uid": "u1"}
+
+    monkeypatch.setattr(fb.firebase_auth, "verify_id_token", _ok_verify)
+    claims = await fb.verify_firebase_token("good-token")
+    assert claims["uid"] == "u1"
+    assert called_kwargs.get("clock_skew_seconds") == 10

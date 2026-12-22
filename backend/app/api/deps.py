@@ -1,8 +1,11 @@
+import logging
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from google.cloud.firestore import AsyncClient
+
+logger = logging.getLogger(__name__)
 
 from app.core.firebase import InvalidFirebaseTokenError, get_firestore_client, verify_firebase_token
 from app.core.config import get_settings
@@ -338,11 +341,13 @@ async def get_current_user(
         headers={"WWW-Authenticate": "Bearer"},
     )
     if credentials is None:
+        logger.info("auth_missing_bearer_credentials")
         raise credentials_exception
 
     try:
         claims = await verify_firebase_token(credentials.credentials)
     except InvalidFirebaseTokenError as exc:
+        logger.warning("auth_invalid_firebase_token")
         raise credentials_exception from exc
 
     from app.core.validators import normalize_and_validate_email, sanitize_fallback_full_name

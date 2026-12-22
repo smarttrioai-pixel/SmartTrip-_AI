@@ -23,6 +23,10 @@ import { firebaseApp } from "@/core/config/firebase";
 import { authApi } from "@/features/authentication/data/authApi";
 import { toApiError } from "@/features/authentication/domain/firebaseErrors";
 import type { LoginPayload, SignupPayload, User } from "@/features/authentication/domain/types";
+import {
+  logAuthDiagnostic,
+  readRedirectTargetFromWindow,
+} from "@/features/authentication/lib/authDiagnostics";
 import { useAuthStore } from "@/features/authentication/store/authStore";
 
 const auth = () => getAuth(firebaseApp);
@@ -156,18 +160,24 @@ export function useLogin() {
   return useMutation<void, ApiError, LoginPayload>({
     mutationFn: async (payload) => {
       try {
+        const persistent = payload.rememberMe !== false;
         await setPersistence(
           auth(),
-          payload.rememberMe === false ? browserSessionPersistence : browserLocalPersistence
+          persistent ? browserLocalPersistence : browserSessionPersistence
         );
         await signInWithEmailAndPassword(auth(), payload.email.trim().toLowerCase(), payload.password);
         const user = await authApi.syncProfile();
-        setUser(user);
+        setUser(user, persistent);
+        logAuthDiagnostic("login_success", { uid: user.id, persistent });
       } catch (error) {
         throw toApiError(error);
       }
     },
-    onSuccess: () => router.replace("/home"),
+    onSuccess: () => {
+      const target = readRedirectTargetFromWindow("/home");
+      logAuthDiagnostic("login_redirect", { target });
+      router.replace(target);
+    },
   });
 }
 
@@ -182,12 +192,17 @@ export function useGoogleLogin() {
         const provider = new GoogleAuthProvider();
         const credential = await signInWithPopup(auth(), provider);
         const user = await authApi.syncProfile(credential.user.displayName ?? undefined);
-        setUser(user);
+        setUser(user, true);
+        logAuthDiagnostic("google_login_success", { uid: user.id });
       } catch (error) {
         throw toApiError(error);
       }
     },
-    onSuccess: () => router.replace("/home"),
+    onSuccess: () => {
+      const target = readRedirectTargetFromWindow("/home");
+      logAuthDiagnostic("google_login_redirect", { target });
+      router.replace(target);
+    },
   });
 }
 
@@ -205,7 +220,7 @@ export function useForgotPassword() {
 
 /** Fetches the current profile from our backend; disabled until a session exists. */
 export function useCurrentUser() {
-  const isAuthenticated = useAuthStore((s) => Boolean(s.user));
+  const isAuthenticated = useAuthStore((s) => s.status === "authenticated" && Boolean(s.user));
   return useQuery({
     queryKey: ["profile"],
     queryFn: authApi.getCurrentProfile,
@@ -220,8 +235,9 @@ export function useLogout() {
   const router = useRouter();
 
   return () => {
+    logAuthDiagnostic("user_logout");
     void signOut(auth());
-    clearUser();
+    clearUser("unauthenticated", null);
     queryClient.clear();
     router.replace("/login");
   };
