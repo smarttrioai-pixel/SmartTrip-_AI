@@ -171,6 +171,7 @@ export const loginSchema = z.object({
     .email("Enter a valid email address")
     .transform((v) => v.toLowerCase()),
   password: z.string().min(1, "Password is required"),
+  rememberMe: z.boolean().optional(),
 });
 export type LoginFormValues = z.infer<typeof loginSchema>;
 
@@ -187,6 +188,9 @@ export const signupSchema = z
       .regex(/[0-9]/, "Include at least one number")
       .regex(/[^A-Za-z0-9\s]/, "Include at least one special character"),
     confirmPassword: z.string().min(1, "Please confirm your password"),
+    termsAccepted: z.boolean().refine((val) => val === true, {
+      message: "Please accept the Terms and Conditions to continue.",
+    }),
   })
   .refine((data) => data.password === data.confirmPassword, {
     message: "Passwords do not match",

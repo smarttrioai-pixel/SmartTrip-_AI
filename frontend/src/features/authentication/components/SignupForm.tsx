@@ -51,6 +51,7 @@ export function SignupForm() {
     resolver: zodResolver(signupSchema),
     mode: "onBlur",
     reValidateMode: "onChange",
+    defaultValues: { termsAccepted: false },
   });
 
   const fullNameValue = watch("fullName") ?? "";
@@ -64,7 +65,12 @@ export function SignupForm() {
   const strength = evaluatePasswordStrength(passwordValue);
   const showStrengthPanel = Boolean(passwordValue.length > 0 || touchedFields.password);
 
-  const onSubmit = (values: SignupFormValues) => signup.mutate(values);
+  const onSubmit = (values: SignupFormValues) =>
+    signup.mutate({
+      fullName: values.fullName,
+      email: values.email,
+      password: values.password,
+    });
 
   if (signup.isSuccess) {
     const { user, verificationEmailSent } = signup.data;
@@ -258,6 +264,32 @@ export function SignupForm() {
         isValid={isFieldValid("confirmPassword", confirmPasswordValue)}
         {...register("confirmPassword")}
       />
+
+      <div className="flex flex-col gap-1">
+        <label className="inline-flex cursor-pointer items-start gap-2.5 text-xs leading-relaxed text-ink-600 dark:text-ink-300">
+          <input
+            type="checkbox"
+            className="mt-0.5 h-4 w-4 rounded border-ink-200 text-brand-500 focus:ring-brand-500 dark:border-ink-700 dark:bg-ink-900"
+            {...register("termsAccepted")}
+          />
+          <span>
+            I agree to the{" "}
+            <Link href="/terms" className="font-medium text-brand-600 hover:underline">
+              Terms and Conditions
+            </Link>{" "}
+            and{" "}
+            <Link href="/privacy" className="font-medium text-brand-600 hover:underline">
+              Privacy Policy
+            </Link>
+            .
+          </span>
+        </label>
+        {errors.termsAccepted && (
+          <p className="text-xs font-medium text-sunset-600">
+            {errors.termsAccepted.message}
+          </p>
+        )}
+      </div>
 
       {signup.isError && (
         <p role="alert" className="rounded-lg bg-sunset-50 px-4 py-2.5 text-sm font-medium text-sunset-600">

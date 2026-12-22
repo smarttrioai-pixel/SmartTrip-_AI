@@ -3,11 +3,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   GoogleAuthProvider,
+  browserLocalPersistence,
+  browserSessionPersistence,
   createUserWithEmailAndPassword,
   getAuth,
   reload,
   sendEmailVerification,
   sendPasswordResetEmail,
+  setPersistence,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -153,6 +156,10 @@ export function useLogin() {
   return useMutation<void, ApiError, LoginPayload>({
     mutationFn: async (payload) => {
       try {
+        await setPersistence(
+          auth(),
+          payload.rememberMe === false ? browserSessionPersistence : browserLocalPersistence
+        );
         await signInWithEmailAndPassword(auth(), payload.email.trim().toLowerCase(), payload.password);
         const user = await authApi.syncProfile();
         setUser(user);

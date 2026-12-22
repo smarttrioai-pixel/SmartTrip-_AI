@@ -1,16 +1,23 @@
 import type { Metadata } from "next";
 
-import { SignupForm } from "@/features/authentication/components/SignupForm";
 import { GoogleLoginButton } from "@/features/authentication/components/GoogleLoginButton";
+import { SignupForm } from "@/features/authentication/components/SignupForm";
 
-export const metadata: Metadata = { title: "Create account — SmartTrip AI" };
+export const metadata: Metadata = {
+  title: "Create account — SmartTrip AI",
+  description: "Create a free SmartTrip AI account for personalized itineraries and smart navigation.",
+};
 
 export default function SignupPage() {
   return (
-    <div className="flex flex-col gap-8">
+    <div className="flex flex-col gap-6">
       <div>
-        <h1 className="font-display text-2xl font-semibold text-ink-900 dark:text-white">Plan your next trip</h1>
-        <p className="mt-1 text-sm text-ink-400">Create your account to get personalized itineraries.</p>
+        <h1 className="font-display text-2xl font-bold tracking-tight text-ink-900 dark:text-white">
+          Create Your Account
+        </h1>
+        <p className="mt-1.5 text-sm text-ink-400">
+          Start planning personalized, place-verified trips with SmartTrip AI.
+        </p>
       </div>
 
       <SignupForm />

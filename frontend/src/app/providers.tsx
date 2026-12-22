@@ -1,6 +1,7 @@
 "use client";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MotionConfig } from "framer-motion";
 import { ThemeProvider } from "next-themes";
 import { useState, type ReactNode } from "react";
 
@@ -25,8 +26,10 @@ export function Providers({ children }: { children: ReactNode }) {
   return (
     <QueryClientProvider client={queryClient}>
       <ThemeProvider attribute="class" defaultTheme="system" enableSystem>
-        <AuthStateListener />
-        {children}
+        <MotionConfig reducedMotion="user">
+          <AuthStateListener />
+          {children}
+        </MotionConfig>
       </ThemeProvider>
     </QueryClientProvider>
   );

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from collections import defaultdict, deque
 
@@ -22,7 +23,7 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 _RATE_LIMIT_MAX_ATTEMPTS = 20
 _RATE_LIMIT_WINDOW_SECONDS = 60.0
-_rate_limit_lock = asyncio.Lock()
+_rate_limit_lock = threading.Lock()
 _rate_limit_buckets: dict[str, deque[float]] = defaultdict(deque)
 
 
@@ -45,7 +46,7 @@ def _extract_client_ip(request: Request) -> str:
 async def _enforce_rate_limit(client_ip: str) -> None:
     now = time.monotonic()
     cutoff = now - _RATE_LIMIT_WINDOW_SECONDS
-    async with _rate_limit_lock:
+    with _rate_limit_lock:
         bucket = _rate_limit_buckets[client_ip]
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
