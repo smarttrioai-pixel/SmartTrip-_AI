@@ -194,8 +194,20 @@ class TripPlannerService:
 
 
 
-    async def list_trips(self, user_id: str, *, saved_only: bool = False) -> list[TripResponse]:
-        trips = await self._trips.list_for_user(user_id, saved_only=saved_only)
+    async def list_trips(
+        self,
+        user_id: str,
+        *,
+        saved_only: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[TripResponse]:
+        trips = await self._trips.list_for_user(
+            user_id,
+            saved_only=saved_only,
+            limit=limit,
+            offset=offset,
+        )
         responses: list[TripResponse] = []
         for t in trips:
             cost_res = calculate_trip_cost_estimate(

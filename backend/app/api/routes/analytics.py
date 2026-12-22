@@ -17,18 +17,58 @@ exist yet — a missing metric is honest, a fabricated one is not.
 """
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
+import logging
+import time
+from datetime import date
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Response
 
-from app.api.deps import CurrentUser, get_memory_engine, get_trip_repository, get_scpm_repository
+from app.api.deps import (
+    CurrentUser,
+    get_memory_engine,
+    get_scpm_repository,
+    get_trip_repository,
+)
 from app.cognitive.memory_engine import MemoryEngine
-from app.repositories.trip_repository import TripRepository
+from app.integrations.geoapify_provider import get_geoapify_provider
+from app.integrations.navigation_service import get_navigation_service
+from app.integrations.weather_service import WeatherService
 from app.repositories.scpm_repository import SCPMRepository
+from app.repositories.trip_repository import TripRepository
+from app.services.place_enrichment_service import get_place_enrichment_service
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/analytics", tags=["Analytics"])
+
+_TRAVEL_TIP_TTL_SECONDS = 900.0
+_travel_tip_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def _extract_validated_preference_match(trips: list[Any], scpm_status: dict[str, Any]) -> tuple[float | None, str | None]:
+    scores: list[float] = []
+    for trip in trips:
+        for day in getattr(trip, "days", None) or []:
+            activities = day.get("activities", []) if isinstance(day, dict) else []
+            for act in activities or []:
+                if not isinstance(act, dict):
+                    continue
+                exp = act.get("explanation")
+                if not isinstance(exp, dict):
+                    continue
+                raw = exp.get("interest_match")
+                if isinstance(raw, (int, float)) and 0.0 <= float(raw) <= 1.0:
+                    scores.append(float(raw))
+    if scores:
+        return round((sum(scores) / len(scores)) * 100.0, 1), "activity_explanations"
+
+    scpm_acc = scpm_status.get("accuracy")
+    if isinstance(scpm_acc, (int, float)) and 0.0 <= float(scpm_acc) <= 1.0:
+        return round(float(scpm_acc) * 100.0, 1), "scpm_evaluation"
+    return None, None
 
 
 async def _build_dashboard(current_user, trip_repository: TripRepository, memory_engine: MemoryEngine, scpm_repository=None) -> dict[str, Any]:
@@ -69,12 +109,24 @@ async def _build_dashboard(current_user, trip_repository: TripRepository, memory
         except Exception:
             scpm_status = {"available": True, "error": "Failed to load SCPM status"}
 
+    preference_match_pct, preference_match_source = _extract_validated_preference_match(trips, scpm_status)
+    active_inferred_count = len(insights.get("inferred_preferences", []))
+    declared_interests = [p.source_text for p in insights.get("preferences", [])]
+    if scpm_status.get("active") or active_inferred_count > 0:
+        scif_status = "active"
+    elif declared_interests or total_trips > 0:
+        scif_status = "initializing"
+    else:
+        scif_status = "ready"
+
     return {
         "user_id": current_user.id,
         "travel_statistics": {
             "total_trips_planned": total_trips,
             "total_destinations": len(distinct_destinations),
             "total_days_planned": total_days,
+            "preference_match_pct": preference_match_pct,
+            "preference_match_source": preference_match_source,
             "distance_and_carbon_tracking": "not yet available — requires live trip GPS tracking (future phase)",
         },
         "budget_analysis": {
@@ -84,9 +136,10 @@ async def _build_dashboard(current_user, trip_repository: TripRepository, memory
             "note": "estimated_cost reflects AI-generated itinerary estimates, not tracked actual spending (Expense Tracker module not yet built)",
             "category_split": "not yet available — activities aren't currently categorized by expense type",
         },
-        "declared_interests": [p.source_text for p in insights.get("preferences", [])],
+        "declared_interests": declared_interests,
+        "scif_status": scif_status,
         "memory_evolution": {
-            "active_inferred_preferences": len(insights.get("inferred_preferences", [])),
+            "active_inferred_preferences": active_inferred_count,
             "behavioral_feature_weights": insights.get("feature_weights", {}),
         },
         "personalization_model": scpm_status,
@@ -105,6 +158,145 @@ async def get_analytics_dashboard(
     scpm_repo: Annotated[SCPMRepository, Depends(get_scpm_repository)],
 ) -> dict[str, Any]:
     return await _build_dashboard(current_user, trip_repository, memory_engine, scpm_repository=scpm_repo)
+
+
+@router.get("/travel-tip", summary="Fetch contextual travel tip backed by Places and Weather services")
+async def get_contextual_travel_tip(
+    current_user: CurrentUser,
+    trip_repository: Annotated[TripRepository, Depends(get_trip_repository)],
+    memory_engine: Annotated[MemoryEngine, Depends(get_memory_engine)],
+) -> dict[str, Any]:
+    """
+    Build a contextual travel tip grounded in the authenticated user's upcoming/recent
+    trips or SCIF preferences, enriched via Google Places (with Geoapify/Wikipedia fallback)
+    and cached Open-Meteo weather. Never fabricates data when unavailable.
+    """
+    trips = await trip_repository.list_for_user(current_user.id, limit=10)
+    insights = await memory_engine.get_insights(current_user.id)
+
+    today_iso = date.today().isoformat()
+    upcoming = [t for t in trips if getattr(t, "end_date", "") >= today_iso]
+    upcoming.sort(key=lambda t: getattr(t, "start_date", "9999-12-31"))
+
+    target_destination: str | None = None
+    context_source = "none"
+    context_label = ""
+    query_hint = ""
+
+    if upcoming:
+        target_destination = upcoming[0].destination
+        context_source = "upcoming_trip"
+        context_label = f"Based on your upcoming {target_destination} trip"
+        query_hint = f"top landmark {target_destination}"
+    elif trips:
+        target_destination = trips[0].destination
+        context_source = "recent_trip"
+        context_label = f"Inspired by your {target_destination} itinerary"
+        query_hint = f"popular attraction {target_destination}"
+    elif insights.get("preferences"):
+        top_pref = insights["preferences"][0].source_text
+        target_destination = top_pref
+        context_source = "scif_preference"
+        context_label = f"Matched to your interest in {top_pref}"
+        query_hint = f"{top_pref} tourist attraction"
+
+    if not target_destination:
+        return {
+            "available": False,
+            "context_source": "none",
+            "context_label": "Waiting for your first trip or interest",
+            "destination": None,
+            "place_name": None,
+            "description": "Plan a trip or save travel interests in Cognitive Memory to unlock personalized attraction and weather insights.",
+            "image_url": None,
+            "category": None,
+            "rating": None,
+            "opening_hours": None,
+            "address": None,
+            "weather": None,
+            "provider": None,
+        }
+
+    cache_key = f"{target_destination.strip().lower()}::{today_iso}"
+    cached = _travel_tip_cache.get(cache_key)
+    now = time.monotonic()
+    if cached and (now - cached[0]) < _TRAVEL_TIP_TTL_SECONDS:
+        payload = dict(cached[1])
+        payload["context_source"] = context_source
+        payload["context_label"] = context_label
+        return payload
+
+    place_data: dict[str, Any] | None = None
+    weather_data: dict[str, Any] | None = None
+
+    try:
+        enrichment_service = get_place_enrichment_service(
+            get_navigation_service(),
+            get_geoapify_provider(),
+        )
+        place_data = await asyncio.wait_for(
+            enrichment_service.enrich_place(
+                query_hint,
+                target_destination,
+                target_destination,
+                category="sights",
+            ),
+            timeout=3.5,
+        )
+    except Exception as exc:
+        logger.debug("travel_tip_place_enrichment_unavailable reason=%s", type(exc).__name__)
+        place_data = None
+
+    if place_data and place_data.get("lat") is not None and place_data.get("lon") is not None:
+        try:
+            weather_service = WeatherService()
+            forecast = await asyncio.wait_for(
+                weather_service.get_forecast(float(place_data["lat"]), float(place_data["lon"])),
+                timeout=2.5,
+            )
+            if isinstance(forecast, dict) and forecast.get("status") != "unavailable":
+                weather_data = {
+                    "condition": forecast.get("condition"),
+                    "temperature_c": forecast.get("temperature"),
+                    "windspeed_kmh": forecast.get("windspeed"),
+                }
+        except Exception as exc:
+            logger.debug("travel_tip_weather_unavailable reason=%s", type(exc).__name__)
+
+    if not place_data:
+        return {
+            "available": False,
+            "context_source": context_source,
+            "context_label": context_label,
+            "destination": target_destination,
+            "place_name": target_destination,
+            "description": f"Live place details for {target_destination} are currently unavailable. Open Explore Mode to inspect landmarks directly.",
+            "image_url": None,
+            "category": None,
+            "rating": None,
+            "opening_hours": None,
+            "address": None,
+            "weather": weather_data,
+            "provider": None,
+        }
+
+    result: dict[str, Any] = {
+        "available": True,
+        "context_source": context_source,
+        "context_label": context_label,
+        "destination": target_destination,
+        "place_name": place_data.get("matched_place_name") or target_destination,
+        "description": place_data.get("wikipedia_summary") or place_data.get("address") or f"Verified highlight in {target_destination}.",
+        "image_url": place_data.get("image_url"),
+        "category": place_data.get("category"),
+        "rating": place_data.get("rating"),
+        "opening_hours": place_data.get("opening_hours"),
+        "address": place_data.get("address"),
+        "weather": weather_data,
+        "provider": place_data.get("source"),
+    }
+    _travel_tip_cache[cache_key] = (now, result)
+    return result
 
 
 @router.get("/export-csv", summary="Export real travel statistics as CSV")

@@ -38,6 +38,8 @@ export interface AnalyticsDashboardResult {
     total_trips_planned: number;
     total_destinations: number;
     total_days_planned: number;
+    preference_match_pct?: number | null;
+    preference_match_source?: string | null;
     distance_and_carbon_tracking: string;
   };
   budget_analysis: {
@@ -48,6 +50,7 @@ export interface AnalyticsDashboardResult {
     category_split: string;
   };
   declared_interests: string[];
+  scif_status?: "active" | "initializing" | "ready";
   memory_evolution: {
     active_inferred_preferences: number;
     behavioral_feature_weights: Record<string, number>;
@@ -55,6 +58,28 @@ export interface AnalyticsDashboardResult {
   personalization_model: SCPMModelStatus;
   recommendation_accuracy: null;
   recommendation_accuracy_note: string;
+}
+
+export interface TravelTipWeather {
+  condition?: string | null;
+  temperature_c?: number | null;
+  windspeed_kmh?: number | null;
+}
+
+export interface TravelTipResult {
+  available: boolean;
+  context_source: "upcoming_trip" | "recent_trip" | "scif_preference" | "none";
+  context_label: string;
+  destination: string | null;
+  place_name: string | null;
+  description: string;
+  image_url: string | null;
+  category: string | null;
+  rating: number | null;
+  opening_hours: string | null;
+  address: string | null;
+  weather: TravelTipWeather | null;
+  provider: string | null;
 }
 
 export interface TrainResponse {
@@ -91,6 +116,11 @@ export interface ModelStatusResponse {
 export const analyticsApi = {
   async getDashboard(): Promise<AnalyticsDashboardResult> {
     const { data } = await apiClient.get<AnalyticsDashboardResult>("/analytics/dashboard");
+    return data;
+  },
+
+  async getTravelTip(): Promise<TravelTipResult> {
+    const { data } = await apiClient.get<TravelTipResult>("/analytics/travel-tip");
     return data;
   },
 

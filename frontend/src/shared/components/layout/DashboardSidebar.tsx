@@ -77,7 +77,7 @@ export function DashboardSidebar() {
   return (
     <aside
       className={cn(
-        "hidden shrink-0 flex-col border-r border-ink-100 bg-white py-4 transition-all duration-200 dark:border-ink-700 dark:bg-ink-900 lg:flex",
+        "hidden shrink-0 flex-col border-r border-brand-800/80 bg-brand-900 py-4 text-white transition-all duration-200 lg:flex",
         collapsed ? "w-[72px] px-2" : "w-60 px-3"
       )}
     >
@@ -90,16 +90,16 @@ export function DashboardSidebar() {
       >
         <Link
           href="/home"
-          className="flex items-center gap-2"
+          className="flex items-center gap-2.5"
           aria-label="SmartTrip AI home"
           title="SmartTrip AI"
         >
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-brand-600 text-white shadow-sm">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-brand-500 text-white shadow-sm">
             <Cpu className="h-4 w-4" />
           </div>
           {!collapsed && (
-            <span className="font-display text-base font-semibold text-ink-900 dark:text-white whitespace-nowrap">
-              SmartTrip AI
+            <span className="whitespace-nowrap font-display text-base font-semibold text-white">
+              SmartTrip <span className="text-brand-300">AI</span>
             </span>
           )}
         </Link>
@@ -109,7 +109,7 @@ export function DashboardSidebar() {
           onClick={() => setCollapsed((c) => !c)}
           aria-label={collapsed ? "Expand navigation sidebar" : "Collapse navigation sidebar"}
           title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-          className="rounded-lg p-1.5 text-ink-400 hover:bg-ink-50 hover:text-ink-700 dark:hover:bg-ink-800 dark:hover:text-ink-200"
+          className="rounded-lg p-1.5 text-brand-100/80 transition-colors hover:bg-white/10 hover:text-white"
         >
           {collapsed ? (
             <PanelLeftOpen className="h-4 w-4" />
@@ -124,7 +124,7 @@ export function DashboardSidebar() {
         {NAV_GROUPS.map((group) => (
           <div key={group.label}>
             {!collapsed && (
-              <p className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider text-ink-400 dark:text-ink-600">
+              <p className="mb-1.5 px-2.5 text-[10px] font-semibold uppercase tracking-wider text-brand-300/75">
                 {group.label}
               </p>
             )}
@@ -143,21 +143,19 @@ export function DashboardSidebar() {
                         ? "flex-col justify-center gap-0.5 px-1 py-2 text-[10px]"
                         : "gap-3 px-3 py-2",
                       isActive
-                        ? "bg-brand-50 text-brand-700 dark:bg-brand-900/30 dark:text-brand-300"
-                        : "text-ink-600 hover:bg-ink-50 dark:text-ink-300 dark:hover:bg-ink-800"
+                        ? "bg-white/15 text-white shadow-sm"
+                        : "text-brand-100/80 hover:bg-white/10 hover:text-white"
                     )}
                     aria-current={isActive ? "page" : undefined}
                   >
                     <Icon
                       className={cn(
                         "h-4 w-4 shrink-0",
-                        isActive
-                          ? "text-brand-600 dark:text-brand-400"
-                          : "text-ink-400 dark:text-ink-500"
+                        isActive ? "text-brand-300" : "text-brand-100/70"
                       )}
                       aria-hidden="true"
                     />
-                    <span className={cn(collapsed ? "truncate max-w-[60px] text-center leading-tight" : "")}>
+                    <span className={cn(collapsed ? "max-w-[60px] truncate text-center leading-tight" : "")}>
                       {collapsed ? item.label.replace("Cognitive ", "").replace("Travel ", "") : item.label}
                     </span>
                   </Link>
@@ -171,12 +169,12 @@ export function DashboardSidebar() {
       {/* User footer */}
       <div
         className={cn(
-          "mt-3 flex items-center rounded-xl border border-ink-100 dark:border-ink-700",
+          "mt-3 flex items-center rounded-xl border border-white/10 bg-white/5",
           collapsed ? "flex-col gap-2 p-2" : "gap-3 px-3 py-2.5"
         )}
       >
         <div
-          className="flex h-8 w-8 items-center justify-center rounded-full bg-brand-100 text-xs font-semibold text-brand-700 dark:bg-brand-900/40 dark:text-brand-300 shrink-0"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-500/30 text-xs font-semibold text-brand-100"
           aria-hidden="true"
           title={user?.fullName ?? "Explorer"}
         >
@@ -184,10 +182,10 @@ export function DashboardSidebar() {
         </div>
         {!collapsed && (
           <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-medium text-ink-900 dark:text-white">
+            <p className="truncate text-sm font-medium text-white">
               {user?.fullName ?? "Explorer"}
             </p>
-            <p className="truncate text-xs text-ink-400 dark:text-ink-500">{user?.email}</p>
+            <p className="truncate text-xs text-brand-100/70">{user?.email}</p>
           </div>
         )}
         <button
@@ -195,7 +193,7 @@ export function DashboardSidebar() {
           onClick={logout}
           aria-label="Log out"
           title="Log out"
-          className="rounded-lg p-1.5 text-ink-400 hover:bg-ink-50 hover:text-ink-700 dark:hover:bg-ink-800 dark:hover:text-ink-200"
+          className="rounded-lg p-1.5 text-brand-100/80 transition-colors hover:bg-white/10 hover:text-white"
         >
           <LogOut className="h-4 w-4" aria-hidden="true" />
         </button>

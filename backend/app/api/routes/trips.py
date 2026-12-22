@@ -17,7 +17,7 @@ Endpoints:
 """
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.api.deps import (
     CurrentUser,
@@ -78,8 +78,15 @@ async def list_trips(
     current_user: CurrentUser,
     trip_service: Annotated[TripPlannerService, Depends(get_trip_planner_service)],
     saved_only: bool = False,
+    limit: int | None = Query(default=None, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
 ) -> list[TripResponse]:
-    return await trip_service.list_trips(current_user.id, saved_only=saved_only)
+    return await trip_service.list_trips(
+        current_user.id,
+        saved_only=saved_only,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/{trip_id}/diagnostics")

@@ -23,11 +23,22 @@ class TripRepository:
             return None
         return Trip.from_snapshot(snapshot.id, snapshot.to_dict())
 
-    async def list_for_user(self, user_id: str, *, saved_only: bool = False) -> list[Trip]:
+    async def list_for_user(
+        self,
+        user_id: str,
+        *,
+        saved_only: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[Trip]:
         query = self._collection.where(filter=FieldFilter("user_id", "==", user_id))
         if saved_only:
             query = query.where(filter=FieldFilter("is_saved", "==", True))
         query = query.order_by("created_at", direction=Query.DESCENDING)
+        if offset > 0:
+            query = query.offset(offset)
+        if limit is not None:
+            query = query.limit(limit)
 
         trips: list[Trip] = []
         async for snapshot in query.stream():

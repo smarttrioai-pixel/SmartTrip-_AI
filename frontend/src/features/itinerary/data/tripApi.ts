@@ -285,9 +285,13 @@ export const tripApi = {
     return toTrip(data);
   },
 
-  async list(savedOnly = false): Promise<Trip[]> {
+  async list(savedOnly = false, options?: { limit?: number; offset?: number }): Promise<Trip[]> {
     const { data } = await apiClient.get<TripDto[]>("/trips", {
-      params: { saved_only: savedOnly },
+      params: {
+        saved_only: savedOnly,
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options?.offset !== undefined ? { offset: options.offset } : {}),
+      },
     });
     return data.map(toTrip);
   },

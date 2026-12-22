@@ -9,6 +9,15 @@ export function useAnalyticsDashboard() {
   });
 }
 
+export function useTravelTip() {
+  return useQuery({
+    queryKey: ["analytics", "travel-tip"],
+    queryFn: () => analyticsApi.getTravelTip(),
+    staleTime: 1000 * 60 * 10,
+    retry: 0,
+  });
+}
+
 export function useSCPMModelStatus() {
   return useQuery({
     queryKey: ["personalization", "model-status"],

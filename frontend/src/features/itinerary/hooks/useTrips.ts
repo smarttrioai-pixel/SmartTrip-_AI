@@ -8,10 +8,10 @@ import type { GenerateItineraryPayload, Trip } from "@/features/itinerary/domain
 
 const TRIPS_QUERY_KEY = ["trips"];
 
-export function useTrips(savedOnly = false) {
+export function useTrips(savedOnly = false, options?: { limit?: number; offset?: number }) {
   return useQuery({
-    queryKey: [...TRIPS_QUERY_KEY, { savedOnly }],
-    queryFn: () => tripApi.list(savedOnly),
+    queryKey: [...TRIPS_QUERY_KEY, { savedOnly, limit: options?.limit, offset: options?.offset }],
+    queryFn: () => tripApi.list(savedOnly, options),
     staleTime: 60 * 1000,
   });
 }
