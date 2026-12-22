@@ -212,9 +212,17 @@ export function PlannerChatPanel({
               <input
                 type="date"
                 value={draftConfig.startDate}
-                onChange={(e) =>
-                  onUpdateDraftConfig({ ...draftConfig, startDate: e.target.value })
-                }
+                onChange={(e) => {
+                  const nextStart = e.target.value;
+                  onUpdateDraftConfig({
+                    ...draftConfig,
+                    startDate: nextStart,
+                    endDate:
+                      draftConfig.endDate && draftConfig.endDate < nextStart
+                        ? nextStart
+                        : draftConfig.endDate,
+                  });
+                }}
                 className="w-full rounded-lg border border-ink-100 bg-white px-2 py-1 text-xs dark:border-ink-700 dark:bg-ink-900 dark:text-white"
               />
             </div>
@@ -222,6 +230,7 @@ export function PlannerChatPanel({
               <label className="mb-0.5 block text-[10px] text-ink-400">End date</label>
               <input
                 type="date"
+                min={draftConfig.startDate}
                 value={draftConfig.endDate}
                 onChange={(e) =>
                   onUpdateDraftConfig({ ...draftConfig, endDate: e.target.value })

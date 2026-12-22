@@ -4,14 +4,14 @@ import { useCallback, useEffect, useState } from "react";
 
 import type { LandmarkAnalysisResult } from "@/features/explore/data/exploreApi";
 import type { Trip } from "@/features/itinerary/domain/types";
+import type { GuideMessage, GuidePhase } from "@/features/tour-guide/domain/types";
+import { useSpeechGuide } from "@/features/tour-guide/hooks/useSpeechGuide";
 import {
   buildActivityNarration,
   buildDayOverview,
   buildLandmarkNarration,
   buildWelcomeMessage,
 } from "@/features/tour-guide/lib/buildGuideScript";
-import type { GuideMessage, GuidePhase } from "@/features/tour-guide/domain/types";
-import { useSpeechGuide } from "@/features/tour-guide/hooks/useSpeechGuide";
 
 function makeId() {
   return Math.random().toString(36).slice(2, 9);
@@ -25,6 +25,7 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
   const speech = useSpeechGuide();
 
   const [phase, setPhase] = useState<GuidePhase>("welcome");
+  const [dayIndex, setDayIndex] = useState(0);
   const [activityIndex, setActivityIndex] = useState(0);
   const [messages, setMessages] = useState<GuideMessage[]>([]);
   const [identifiedLandmark, setIdentifiedLandmark] = useState<LandmarkAnalysisResult | null>(null);
@@ -35,6 +36,7 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
 
   useEffect(() => {
     setPhase("welcome");
+    setDayIndex(0);
     setActivityIndex(0);
     setMessages([]);
     setIdentifiedLandmark(null);
@@ -45,8 +47,20 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
     speech.stop(true);
   }, [trip?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const dayPlan = trip?.days[0];
+  const days = trip?.days ?? [];
+  const safeDayIndex = Math.min(dayIndex, Math.max(0, days.length - 1));
+  const dayPlan = days[safeDayIndex];
   const activities = dayPlan?.activities ?? [];
+  const currentActivity = activities[activityIndex] ?? null;
+
+  const selectDay = useCallback(
+    (nextIdx: number) => {
+      setDayIndex(nextIdx);
+      setActivityIndex(0);
+      speech.stop(true);
+    },
+    [speech]
+  );
 
   // Show the welcome narration text & message without auto-playing audio on page open.
   const greet = useCallback(() => {
@@ -93,6 +107,7 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
       const activity = activities[index];
       if (!activity) return;
 
+      setPhase("walkthrough");
       setActivityIndex(index);
       setHasAudioPlayed(true);
       const narration = buildActivityNarration(activity, index, activities.length);
@@ -102,19 +117,28 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
     [activities, speech]
   );
 
+  const prevActivity = useCallback(() => {
+    if (activityIndex <= 0) return;
+    narrateActivity(activityIndex - 1);
+  }, [activityIndex, narrateActivity]);
+
   const nextActivity = useCallback(() => {
     const next = activityIndex + 1;
     if (next >= activities.length) {
       setPhase("finished");
       setHasAudioPlayed(true);
-      const done =
-        "That's your full Day 1 plan! Tap 'Identify what I'm seeing' anytime to learn about landmarks around you, or ask me anything below.";
+      const done = `That's your full Day ${dayPlan?.dayNumber ?? 1} plan! Switch days, ask a question, or tap 'Tell me more about this place' anytime.`;
       setMessages((prev) => addMessage(prev, "guide", done));
       speech.speak(done);
       return;
     }
     narrateActivity(next);
-  }, [activityIndex, activities.length, narrateActivity, speech]);
+  }, [activityIndex, activities.length, dayPlan?.dayNumber, narrateActivity, speech]);
+
+  const appendGuideNote = useCallback((text: string) => {
+    setMessages((prev) => addMessage(prev, "guide", text));
+    speech.setSubtitle(text);
+  }, [speech]);
 
   const handleLandmarkIdentified = useCallback(
     (result: LandmarkAnalysisResult) => {
@@ -158,7 +182,9 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
   return {
     phase,
     hasAudioPlayed,
+    dayIndex: safeDayIndex,
     activityIndex,
+    currentActivity,
     messages,
     identifiedLandmark,
     showFullItinerary,
@@ -167,11 +193,14 @@ export function useTourGuide(trip: Trip | undefined, userName: string) {
     dayPlan,
     activities,
     speech,
+    selectDay,
     greet,
     playCurrentNarration,
     startWalkthrough,
     narrateActivity,
+    prevActivity,
     nextActivity,
+    appendGuideNote,
     handleLandmarkIdentified,
     askAboutCurrentContext,
     toggleFullItinerary,

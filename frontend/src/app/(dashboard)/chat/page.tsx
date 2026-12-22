@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { ChatSidebar } from "@/features/chat/components/ChatSidebar";
 import { ChatWindow } from "@/features/chat/components/ChatWindow";
@@ -12,6 +12,19 @@ export default function ChatPage() {
   const [chatMode, setChatMode] = useState<ChatMode>("general");
   const [mobileHistoryOpen, setMobileHistoryOpen] = useState(false);
   const [desktopHistoryCollapsed, setDesktopHistoryCollapsed] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const tripParam = params.get("tripId")?.trim();
+    const modeParam = params.get("mode")?.trim();
+    if (tripParam) {
+      setSelectedTripId(tripParam);
+      setChatMode(
+        modeParam === "trip_modification" ? "trip_modification" : "trip_assistant"
+      );
+    }
+  }, []);
 
   const handleSelectChat = (chat: ChatSummary) => {
     setActiveChatId(chat.id);

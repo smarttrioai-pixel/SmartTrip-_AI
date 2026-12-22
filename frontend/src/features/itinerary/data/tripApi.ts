@@ -304,6 +304,26 @@ export const tripApi = {
     await apiClient.delete(`/trips/${tripId}`);
   },
 
+  async duplicate(tripId: string): Promise<Trip> {
+    const { data } = await apiClient.post<TripDto>(`/trips/${tripId}/duplicate`);
+    return toTrip(data);
+  },
+
+  async downloadPdf(tripId: string, destination: string): Promise<void> {
+    const { data } = await apiClient.get<Blob>(`/trips/${tripId}/export-pdf`, {
+      responseType: "blob",
+    });
+    const url = URL.createObjectURL(data);
+    const a = document.createElement("a");
+    a.href = url;
+    const slug = destination.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    a.download = `SmartTrip-${slug || tripId}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
   async modifyItinerary(
     tripId: string,
     payload: ModifyItineraryRequest

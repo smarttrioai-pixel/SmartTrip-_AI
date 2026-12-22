@@ -26,6 +26,15 @@ export interface DiaryExpense {
   currency: string;
 }
 
+export const DIARY_MOODS = [
+  "Inspired",
+  "Relaxed",
+  "Adventurous",
+  "Excited",
+  "Grateful",
+  "Tired",
+] as const;
+
 export interface DiaryEntry {
   id: string;
   entry_id?: string;
@@ -39,6 +48,10 @@ export interface DiaryEntry {
   description: string;
   photos: DiaryPhoto[];
   rating?: number | null;
+  mood?: string | null;
+  lat?: number | null;
+  lon?: number | null;
+  is_completed_activity?: boolean;
   places_visited: string[];
   notes: string[];
   expenses: DiaryExpense[];
@@ -58,6 +71,10 @@ export interface CreateDiaryEntryPayload {
   description: string;
   photos: DiaryPhoto[];
   rating?: number | null;
+  mood?: string | null;
+  lat?: number | null;
+  lon?: number | null;
+  is_completed_activity?: boolean;
 }
 
 export interface UpdateDiaryEntryPayload {
@@ -70,6 +87,10 @@ export interface UpdateDiaryEntryPayload {
   photos?: DiaryPhoto[];
   rating?: number | null;
   clear_rating?: boolean;
+  mood?: string | null;
+  lat?: number | null;
+  lon?: number | null;
+  is_completed_activity?: boolean;
 }
 
 export interface DiaryTripOption {

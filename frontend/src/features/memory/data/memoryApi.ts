@@ -50,6 +50,17 @@ export const memoryApi = {
     await apiClient.post("/memory/preferences", { source_text: sourceText, source_type: "explicit_interest" });
   },
 
+  async updatePreference(preferenceId: string, sourceText: string): Promise<void> {
+    await apiClient.put(`/memory/preferences/${preferenceId}`, {
+      source_text: sourceText,
+      source_type: "explicit_interest",
+    });
+  },
+
+  async deletePreference(preferenceId: string): Promise<void> {
+    await apiClient.delete(`/memory/preferences/${preferenceId}`);
+  },
+
   async rejectInference(inferenceId: string): Promise<void> {
     await apiClient.post(`/memory/inferences/${inferenceId}/reject`);
   },

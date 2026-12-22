@@ -51,6 +51,15 @@ export interface AnalyticsDashboardResult {
   };
   declared_interests: string[];
   scif_status?: "active" | "initializing" | "ready";
+  category_distribution?: Record<string, number>;
+  destination_distribution?: Array<{ destination: string; trips: number; days: number }>;
+  trips_over_time?: Array<{ month: string; trips: number; budget: number; estimated_cost: number }>;
+  budget_vs_estimated?: Array<{
+    destination: string;
+    budget: number;
+    estimated_cost: number;
+    currency: string;
+  }>;
   memory_evolution: {
     active_inferred_preferences: number;
     behavioral_feature_weights: Record<string, number>;

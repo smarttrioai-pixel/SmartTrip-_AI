@@ -20,6 +20,27 @@ export interface LandmarkQAResponse {
   answer: string;
 }
 
+export interface TellMeMoreResult {
+  place_name: string;
+  verified_place?: {
+    matched_place_name?: string | null;
+    image_url?: string | null;
+    address?: string | null;
+    rating?: number | null;
+    opening_hours?: string | null;
+    category?: string | null;
+    source?: string | null;
+  } | null;
+  wikipedia?: {
+    title?: string;
+    summary?: string;
+    url?: string;
+    thumbnail?: string | null;
+  } | null;
+  ai_narrative: string;
+  has_verified_data: boolean;
+}
+
 export const exploreApi = {
   async analyzeLandmark(promptHint: string = "", imageB64?: string): Promise<LandmarkAnalysisResult> {
     const { data } = await apiClient.post<LandmarkAnalysisResult>("/explore/analyze-landmark", {
@@ -38,6 +59,21 @@ export const exploreApi = {
       landmark_name: landmarkName,
       question,
       image_b64: imageB64 ?? null,
+    });
+    return data;
+  },
+
+  async tellMeMore(payload: {
+    placeName: string;
+    destination?: string;
+    locationHint?: string;
+    category?: string;
+  }): Promise<TellMeMoreResult> {
+    const { data } = await apiClient.post<TellMeMoreResult>("/explore/tell-me-more", {
+      place_name: payload.placeName,
+      destination: payload.destination ?? "",
+      location_hint: payload.locationHint ?? "",
+      category: payload.category ?? "",
     });
     return data;
   },

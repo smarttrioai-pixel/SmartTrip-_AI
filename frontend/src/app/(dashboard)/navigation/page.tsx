@@ -64,6 +64,23 @@ export default function NavigationPage() {
     poiCategory
   );
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const destParam = new URLSearchParams(window.location.search).get("destination")?.trim();
+    if (!destParam) return;
+    setDestinationText(destParam);
+    navigationApi
+      .geocode(destParam)
+      .then((geo) => {
+        setDestinationPoint({
+          lat: geo.lat,
+          lon: geo.lon,
+          label: destParam,
+        });
+      })
+      .catch(() => undefined);
+  }, []);
+
   const { data: savedRoutes = [] } = useSavedRoutes();
   const saveRouteMutation = useSaveRoute();
   const deleteRouteMutation = useDeleteSavedRoute();

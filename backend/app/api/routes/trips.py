@@ -207,6 +207,114 @@ async def delete_trip(
     await trip_service.delete_trip(trip_id)
 
 
+@router.post("/{trip_id}/duplicate", response_model=TripResponse, status_code=status.HTTP_201_CREATED)
+async def duplicate_trip(
+    trip_id: str,
+    current_user: CurrentUser,
+    trip_repo: Annotated[TripRepository, Depends(get_trip_repository)],
+) -> TripResponse:
+    """Clone an authenticated user's trip record cleanly."""
+    source = await trip_repo.get_by_id(trip_id)
+    if source is None or source.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trip not found.")
+
+    import copy
+    from app.services.cost_estimator import calculate_trip_cost_estimate
+
+    copied_days = copy.deepcopy(source.days or [])
+    cost_res = calculate_trip_cost_estimate(
+        raw_estimated_cost=getattr(source, "estimated_total_cost", None),
+        days=copied_days,
+        budget=source.budget,
+    )
+    created = await trip_repo.create(
+        {
+            "user_id": current_user.id,
+            "destination": f"{source.destination} (Copy)",
+            "start_date": source.start_date,
+            "end_date": source.end_date,
+            "budget": source.budget,
+            "currency": source.currency,
+            "travel_style": source.travel_style,
+            "days": copied_days,
+            "estimated_total_cost": cost_res.estimated_total_cost,
+            "cost_estimate_status": getattr(source, "cost_estimate_status", None) or cost_res.status,
+            "cost_estimate_note": getattr(source, "cost_estimate_note", None) or cost_res.note,
+            "is_saved": True,
+        }
+    )
+    return TripResponse(
+        id=created.id,
+        destination=created.destination,
+        start_date=created.start_date,
+        end_date=created.end_date,
+        budget=created.budget,
+        currency=created.currency,
+        travel_style=created.travel_style,
+        days=created.days,
+        estimated_total_cost=created.estimated_total_cost,
+        cost_estimate_status=created.cost_estimate_status,
+        cost_estimate_note=created.cost_estimate_note,
+        is_saved=created.is_saved,
+    )
+
+
+@router.get("/{trip_id}/export-pdf", summary="Export itinerary as PDF")
+async def export_trip_pdf(
+    trip_id: str,
+    current_user: CurrentUser,
+    trip_repo: Annotated[TripRepository, Depends(get_trip_repository)],
+) -> Response:
+    """Export an authenticated user's trip itinerary as a formatted PDF."""
+    import io
+    from xml.sax.saxutils import escape as xml_escape
+    from fastapi import Response
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+
+    trip = await trip_repo.get_by_id(trip_id)
+    if trip is None or trip.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trip not found.")
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=letter, leftMargin=44, rightMargin=44, topMargin=44, bottomMargin=44)
+    styles = getSampleStyleSheet()
+    elements = [
+        Paragraph(f"SmartTrip AI Itinerary: {xml_escape(trip.destination)}", styles["Title"]),
+        Paragraph(
+            f"Dates: {xml_escape(trip.start_date)} to {xml_escape(trip.end_date)} | Style: {xml_escape(trip.travel_style)} | Budget: {trip.budget:,.0f} {xml_escape(trip.currency)}",
+            styles["Normal"],
+        ),
+        Spacer(1, 12),
+    ]
+
+    for day in trip.days or []:
+        day_num = day.get("day_number", 1)
+        day_title = xml_escape(str(day.get("title") or f"Day {day_num}"))
+        elements.append(Paragraph(f"Day {day_num}: {day_title}", styles["Heading2"]))
+        for act in day.get("activities", []) or []:
+            time_str = xml_escape(str(act.get("time") or ""))
+            title_str = xml_escape(str(act.get("title") or "Activity"))
+            loc_str = xml_escape(str(act.get("location") or ""))
+            desc_str = xml_escape(str(act.get("description") or ""))
+            line = f"<b>{time_str} — {title_str}</b>"
+            if loc_str:
+                line += f" ({loc_str})"
+            elements.append(Paragraph(line, styles["Normal"]))
+            if desc_str:
+                elements.append(Paragraph(desc_str, styles["Normal"]))
+            elements.append(Spacer(1, 6))
+        elements.append(Spacer(1, 10))
+
+    doc.build(elements)
+    return Response(
+        content=buffer.getvalue(),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=SmartTrip_Itinerary_{trip_id}.pdf"},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Itinerary modification
 # ---------------------------------------------------------------------------

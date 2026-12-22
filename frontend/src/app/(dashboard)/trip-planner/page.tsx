@@ -1,7 +1,15 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Map as MapIcon, MessageSquare, ListTodo, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import {
+  Map as MapIcon,
+  Maximize2,
+  Minimize2,
+  MessageSquare,
+  ListTodo,
+  PanelLeftClose,
+  PanelLeftOpen,
+} from "lucide-react";
 
 import { chatApi } from "@/features/chat/data/chatApi";
 import {
@@ -52,6 +60,7 @@ export default function TripPlannerPage() {
   const [selectedActivityKey, setSelectedActivityKey] = useState<string | null>(null);
   const [mobileTab, setMobileTab] = useState<MobileTab>("chat");
   const [tabletChatCollapsed, setTabletChatCollapsed] = useState(false);
+  const [mapExpanded, setMapExpanded] = useState(false);
 
   const generateMutation = useGenerateItinerary();
   const isGeneratingRef = useRef(false);
@@ -372,6 +381,64 @@ export default function TripPlannerPage() {
         </div>
       </div>
 
+      {/* Desktop Trip Summary + Map Expand/Collapse Bar */}
+      {generatedTrip && (
+        <div className="hidden lg:flex shrink-0 items-center justify-between gap-4 border-b border-ink-100 bg-ink-50/70 px-4 py-2 text-xs dark:border-ink-700 dark:bg-ink-800/60">
+          <div className="flex flex-wrap items-center gap-4 text-ink-600 dark:text-ink-300">
+            <span className="font-semibold text-ink-900 dark:text-white">
+              {generatedTrip.destination}
+            </span>
+            <span>
+              Duration: <strong className="text-ink-900 dark:text-white">{days.length}d</strong>
+            </span>
+            <span>
+              Activities:{" "}
+              <strong className="text-ink-900 dark:text-white">{allActivities.length}</strong>
+            </span>
+            <span>
+              Budget:{" "}
+              <strong className="text-ink-900 dark:text-white">
+                {generatedTrip.budget.toLocaleString()} {generatedTrip.currency}
+              </strong>
+            </span>
+            <span>
+              Est. Cost:{" "}
+              <strong className="text-brand-700 dark:text-brand-300">
+                {generatedTrip.costEstimateStatus === "unavailable" ||
+                !(
+                  typeof generatedTrip.estimatedTotalCost === "number" &&
+                  Number.isFinite(generatedTrip.estimatedTotalCost) &&
+                  generatedTrip.estimatedTotalCost > 0
+                )
+                  ? "Unavailable"
+                  : `${generatedTrip.estimatedTotalCost.toLocaleString()} ${generatedTrip.currency}`}
+              </strong>
+            </span>
+            <span className="capitalize">
+              Style: <strong className="text-ink-900 dark:text-white">{generatedTrip.travelStyle}</strong>
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setMapExpanded((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-white px-2.5 py-1 font-medium text-ink-700 transition-colors hover:bg-ink-50 dark:border-ink-700 dark:bg-ink-900 dark:text-ink-200"
+          >
+            {mapExpanded ? (
+              <>
+                <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Restore Panels
+              </>
+            ) : (
+              <>
+                <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Expand Map
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
       {/* Three-Panel Workspace (~27% Chat | ~32% Itinerary | ~41% Map on desktop) */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* LEFT PANEL: AI Travel Chat */}
@@ -380,7 +447,7 @@ export default function TripPlannerPage() {
             mobileTab === "chat" ? "flex w-full" : "hidden"
           } ${
             tabletChatCollapsed ? "md:hidden" : "md:flex md:w-[32%]"
-          } lg:flex lg:w-[27%] lg:min-w-[290px] h-full flex-col min-h-0`}
+          } ${mapExpanded ? "lg:hidden" : "lg:flex lg:w-[27%] lg:min-w-[290px]"} h-full flex-col min-h-0`}
         >
           <PlannerChatPanel
             activeTrip={generatedTrip}

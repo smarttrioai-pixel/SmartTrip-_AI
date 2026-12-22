@@ -1,8 +1,19 @@
-from typing import Annotated
+import asyncio
+import json
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response, status
 
-from app.api.deps import CurrentUser, get_user_repository
+from app.api.deps import (
+    CurrentUser,
+    get_chat_repository,
+    get_memory_engine,
+    get_trip_repository,
+    get_user_repository,
+)
+from app.cognitive.memory_engine import MemoryEngine
+from app.repositories.chat_repository import ChatRepository
+from app.repositories.trip_repository import TripRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.profile import (
     ProfileResponse,
@@ -69,3 +80,93 @@ async def update_preferences(
 ) -> ProfileResponse:
     updated_user = await user_repository.update_preferences(current_user.id, payload.model_dump())
     return _to_response(updated_user)
+
+
+@router.get("/export", summary="Export authenticated user's personal data as JSON")
+async def export_personal_data(
+    current_user: CurrentUser,
+    trip_repo: Annotated[TripRepository, Depends(get_trip_repository)],
+    chat_repo: Annotated[ChatRepository, Depends(get_chat_repository)],
+    memory_engine: Annotated[MemoryEngine, Depends(get_memory_engine)],
+) -> Response:
+    trips = await trip_repo.list_for_user(current_user.id)
+    chats = await chat_repo.list_for_user(current_user.id, include_archived=True)
+    insights = await memory_engine.get_insights(current_user.id)
+
+    payload: dict[str, Any] = {
+        "profile": _to_response(current_user).model_dump(),
+        "trips": [
+            {
+                "id": t.id,
+                "destination": t.destination,
+                "start_date": t.start_date,
+                "end_date": t.end_date,
+                "budget": t.budget,
+                "currency": t.currency,
+                "travel_style": t.travel_style,
+                "is_saved": t.is_saved,
+                "days": t.days,
+            }
+            for t in trips
+        ],
+        "chats": chats,
+        "memory": {
+            "preferences": [
+                {"id": p.id, "source_text": p.source_text, "source_type": p.source_type, "weight": p.weight}
+                for p in insights.get("preferences", [])
+            ],
+            "inferred_preferences": [
+                {
+                    "id": p.id,
+                    "statement": p.statement,
+                    "confidence": p.confidence,
+                    "supporting_event_count": p.supporting_event_count,
+                    "status": p.status,
+                }
+                for p in insights.get("inferred_preferences", [])
+            ],
+            "feature_weights": insights.get("feature_weights", {}),
+        },
+    }
+    return Response(
+        content=json.dumps(payload, indent=2, default=str).encode("utf-8"),
+        media_type="application/json",
+        headers={"Content-Disposition": f"attachment; filename=SmartTrip_Data_{current_user.id}.json"},
+    )
+
+
+@router.delete("", status_code=status.HTTP_204_NO_CONTENT, summary="Delete authenticated user's account and data")
+async def delete_account(
+    current_user: CurrentUser,
+    user_repository: Annotated[UserRepository, Depends(get_user_repository)],
+    trip_repo: Annotated[TripRepository, Depends(get_trip_repository)],
+    chat_repo: Annotated[ChatRepository, Depends(get_chat_repository)],
+) -> Response:
+    trips = await trip_repo.list_for_user(current_user.id)
+    for t in trips:
+        await trip_repo.delete(t.id)
+
+    chats = await chat_repo.list_for_user(current_user.id, include_archived=True)
+    for c in chats:
+        cid = c.get("id")
+        if cid:
+            await chat_repo.delete(cid, current_user.id)
+
+    # Delete user profile and memory documents from Firestore if collection handle is present
+    if hasattr(user_repository, "_collection"):
+        db = user_repository._collection._client
+        await user_repository._collection.document(current_user.id).delete()
+        if db is not None:
+            await db.collection("memory_longterm").document(current_user.id).delete()
+            await db.collection("memory_behavioral").document(current_user.id).delete()
+
+    try:
+        import firebase_admin
+        from firebase_admin import auth as fb_auth
+
+        if firebase_admin._apps:
+            await asyncio.to_thread(fb_auth.delete_user, current_user.id)
+    except Exception:
+        pass
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

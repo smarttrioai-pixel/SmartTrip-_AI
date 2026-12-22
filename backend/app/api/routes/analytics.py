@@ -119,6 +119,59 @@ async def _build_dashboard(current_user, trip_repository: TripRepository, memory
     else:
         scif_status = "ready"
 
+    category_distribution: dict[str, int] = {}
+    destination_buckets: dict[str, dict[str, Any]] = {}
+    monthly_buckets: dict[str, dict[str, Any]] = {}
+    budget_vs_estimated: list[dict[str, Any]] = []
+
+    for t in trips:
+        dest_name = str(getattr(t, "destination", "") or "").strip()
+        if dest_name:
+            dest_key = dest_name.lower()
+            entry = destination_buckets.setdefault(dest_key, {"destination": dest_name, "trips": 0, "days": 0})
+            entry["trips"] += 1
+            entry["days"] += len(getattr(t, "days", None) or [])
+
+        start_str = str(getattr(t, "start_date", "") or "")
+        month_key = start_str[:7] if len(start_str) >= 7 and start_str[4] == "-" else "Unknown"
+        m_entry = monthly_buckets.setdefault(
+            month_key,
+            {"month": month_key, "trips": 0, "budget": 0.0, "estimated_cost": 0.0},
+        )
+        m_entry["trips"] += 1
+        m_entry["budget"] = round(m_entry["budget"] + float(getattr(t, "budget", 0) or 0), 2)
+        m_entry["estimated_cost"] = round(
+            m_entry["estimated_cost"] + float(getattr(t, "estimated_total_cost", 0) or 0), 2
+        )
+
+        if len(budget_vs_estimated) < 10:
+            budget_vs_estimated.append(
+                {
+                    "destination": dest_name or "Trip",
+                    "budget": round(float(getattr(t, "budget", 0) or 0), 2),
+                    "estimated_cost": round(float(getattr(t, "estimated_total_cost", 0) or 0), 2),
+                    "currency": getattr(t, "currency", "USD"),
+                }
+            )
+
+        for day in getattr(t, "days", None) or []:
+            activities = day.get("activities", []) if isinstance(day, dict) else []
+            for act in activities or []:
+                if not isinstance(act, dict):
+                    continue
+                cat = str(act.get("display_category") or act.get("category") or "other").strip().lower()
+                if cat:
+                    category_distribution[cat] = category_distribution.get(cat, 0) + 1
+
+    destination_distribution = sorted(
+        destination_buckets.values(),
+        key=lambda x: (-x["trips"], x["destination"]),
+    )
+    trips_over_time = sorted(
+        [m for m in monthly_buckets.values() if m["month"] != "Unknown"],
+        key=lambda x: x["month"],
+    )
+
     return {
         "user_id": current_user.id,
         "travel_statistics": {
@@ -134,8 +187,12 @@ async def _build_dashboard(current_user, trip_repository: TripRepository, memory
             "total_estimated_cost": round(total_estimated_cost, 2),
             "savings_rate_pct": savings_rate_pct,
             "note": "estimated_cost reflects AI-generated itinerary estimates, not tracked actual spending (Expense Tracker module not yet built)",
-            "category_split": "not yet available — activities aren't currently categorized by expense type",
+            "category_split": "derived_from_activities" if category_distribution else "not yet available — plan a trip to populate activity categories",
         },
+        "category_distribution": category_distribution,
+        "destination_distribution": destination_distribution,
+        "trips_over_time": trips_over_time,
+        "budget_vs_estimated": budget_vs_estimated,
         "declared_interests": declared_interests,
         "scif_status": scif_status,
         "memory_evolution": {

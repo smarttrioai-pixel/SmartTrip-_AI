@@ -49,7 +49,7 @@ export function ChatWindow({
   onOpenMobileHistory,
 }: ChatWindowProps) {
   const { data: history, isLoading: historyLoading } = useChatHistory(activeChatId);
-  const { data: savedTrips = [], isLoading: tripsLoading } = useTrips(true);
+  const { data: savedTrips = [], isLoading: tripsLoading } = useTrips(false);
   const sendMessage = useSendMessage();
   const updateChat = useUpdateChat();
 
@@ -381,9 +381,25 @@ export function ChatWindow({
         )}
 
         <div className="mx-auto max-w-4xl space-y-4">
-          {messages.map((message, i) => (
-            <MessageBubble key={`${activeChatId ?? "new"}-${i}`} message={message} chatId={activeChatId} />
-          ))}
+          {messages.map((message, i) => {
+            const isLastAssistant =
+              message.role === "assistant" && i === messages.length - 1;
+            const prevUserMsg = [...messages]
+              .slice(0, i)
+              .reverse()
+              .find((m) => m.role === "user");
+            return (
+              <MessageBubble
+                key={`${activeChatId ?? "new"}-${i}`}
+                message={message}
+                chatId={activeChatId}
+                canRegenerate={isLastAssistant && Boolean(prevUserMsg) && !sendMessage.isPending}
+                onRegenerate={
+                  prevUserMsg ? () => handleSend(prevUserMsg.content) : undefined
+                }
+              />
+            );
+          })}
 
           {sendMessage.isPending && (
             <div className="flex items-center gap-2 px-2 text-xs text-slate-500">

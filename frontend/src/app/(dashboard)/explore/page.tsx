@@ -173,22 +173,31 @@ function ExploreARPageContent() {
             )}
 
             {!isCameraActive && !capturedPreviewUrl && (
-              <div className="relative z-10 flex flex-col items-center gap-3 text-center p-6 bg-ink-950/60 backdrop-blur-sm rounded-2xl border border-ink-800">
-                <div className="h-20 w-20 rounded-full border-2 border-dashed border-brand-400 flex items-center justify-center text-brand-400">
-                  <Camera className="h-10 w-10" />
+              <div className="relative z-10 flex flex-col items-center gap-3 text-center p-6 bg-ink-950/70 backdrop-blur-sm rounded-2xl border border-ink-800 max-w-sm">
+                <div className="h-16 w-16 rounded-full border-2 border-dashed border-brand-400 flex items-center justify-center text-brand-400">
+                  <Camera className="h-8 w-8" />
                 </div>
-                <p className="text-xs text-ink-300">Start the camera or upload a photo to identify a landmark</p>
-                {cameraError && <p className="text-xs text-sunset-400">{cameraError}</p>}
+                <p className="text-sm font-medium text-white">Camera &amp; Photo Landmark Identifier</p>
+                <p className="text-xs text-ink-300 leading-relaxed">
+                  Point your camera at a monument or upload an existing travel photo. Gemini Vision
+                  analyzes the image directly without guessing.
+                </p>
+                {cameraError && (
+                  <p className="rounded-lg bg-sunset-500/20 px-3 py-2 text-xs text-sunset-300">
+                    {cameraError}
+                  </p>
+                )}
               </div>
             )}
 
             {capturedPreviewUrl && (
               <button
                 onClick={clearCapturedImage}
-                className="absolute top-4 right-4 rounded-full bg-ink-950/80 p-2 text-white hover:bg-ink-900"
-                title="Remove photo"
+                className="absolute top-4 right-4 rounded-full bg-ink-950/80 px-3 py-1.5 text-xs font-medium text-white hover:bg-ink-900 inline-flex items-center gap-1"
+                title="Retake or remove photo"
               >
-                <X className="h-4 w-4" />
+                <X className="h-3.5 w-3.5" />
+                Retake
               </button>
             )}
 
@@ -276,9 +285,32 @@ function ExploreARPageContent() {
               </p>
             ) : (
               <>
-                <p className="text-xs leading-relaxed text-ink-700 dark:text-ink-300 bg-ink-50 dark:bg-ink-800 p-3 rounded-xl">
-                  {analysisResult.historical_background || "No historical background available for this result."}
-                </p>
+                <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] font-medium text-amber-800 dark:border-amber-900/40 dark:bg-amber-950/30 dark:text-amber-300">
+                  AI-identified ({Math.round(analysisResult.confidence * 100)}% confidence)
+                  {analysisResult.uncertain
+                    ? " — low certainty; confirm venue details independently."
+                    : " — AI visual match; verify official hours or venue details separately."}
+                </div>
+
+                <div>
+                  <h3 className="text-xs font-semibold text-ink-500 uppercase tracking-wider mb-1.5">
+                    Historical Background
+                  </h3>
+                  <p className="text-xs leading-relaxed text-ink-700 dark:text-ink-300 bg-ink-50 dark:bg-ink-800 p-3 rounded-xl">
+                    {analysisResult.historical_background || "No historical background available for this result."}
+                  </p>
+                </div>
+
+                {analysisResult.cultural_importance && (
+                  <div>
+                    <h3 className="text-xs font-semibold text-ink-500 uppercase tracking-wider mb-1.5">
+                      Interesting Facts &amp; Cultural Significance
+                    </h3>
+                    <p className="text-xs leading-relaxed text-ink-700 dark:text-ink-300 bg-ink-50 dark:bg-ink-800 p-3 rounded-xl">
+                      {analysisResult.cultural_importance}
+                    </p>
+                  </div>
+                )}
 
                 {analysisResult.architectural_highlights.length > 0 && (
                   <div>

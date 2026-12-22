@@ -50,6 +50,10 @@ def _normalize_entry(doc_id: str, data: dict[str, Any] | None, trip_id: str, use
         "ratings": dict(raw.get("ratings") or {}),
         "ai_story": raw.get("ai_story"),
         "writing_style": str(raw.get("writing_style") or "journal"),
+        "mood": (str(raw.get("mood")).strip() or None) if raw.get("mood") else None,
+        "lat": raw.get("lat"),
+        "lon": raw.get("lon"),
+        "is_completed_activity": bool(raw.get("is_completed_activity", False)),
         "created_at": created_iso,
         "updated_at": updated_iso,
     }
@@ -173,6 +177,10 @@ class DiaryRepository:
             "ratings": dict(data.get("ratings") or ({place_name: rating} if place_name and rating else {})),
             "ai_story": None,
             "writing_style": str(data.get("writing_style") or "journal"),
+            "mood": (str(data.get("mood")).strip() or None) if data.get("mood") else None,
+            "lat": data.get("lat"),
+            "lon": data.get("lon"),
+            "is_completed_activity": bool(data.get("is_completed_activity", False)),
             "created_at": now,
             "updated_at": now,
         }

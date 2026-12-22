@@ -77,6 +77,30 @@ async def save_preference(
     return {"message": "Preference saved."}
 
 
+@router.put("/preferences/{preference_id}", status_code=status.HTTP_200_OK)
+async def update_preference(
+    preference_id: str,
+    payload: SavePreferenceRequest,
+    current_user: CurrentUser,
+    memory_engine: Annotated[MemoryEngine, Depends(get_memory_engine)],
+) -> dict[str, str]:
+    updated = await memory_engine.update_preference(current_user.id, preference_id, payload.source_text)
+    if not updated:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preference not found.")
+    return {"message": "Preference updated."}
+
+
+@router.delete("/preferences/{preference_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_preference(
+    preference_id: str,
+    current_user: CurrentUser,
+    memory_engine: Annotated[MemoryEngine, Depends(get_memory_engine)],
+) -> None:
+    deleted = await memory_engine.delete_preference(current_user.id, preference_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preference not found.")
+
+
 @router.post("/inferences/{inference_id}/reject", status_code=status.HTTP_200_OK)
 async def reject_inference(
     inference_id: str,

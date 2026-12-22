@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { Clock, Edit3, MapPin, Star, Trash2 } from "lucide-react";
+import { CheckCircle2, Clock, Edit3, MapPin, Smile, Star, Trash2 } from "lucide-react";
 
 import type { DiaryEntry as DiaryEntryType } from "../domain/types";
 import { DiaryPhotoGrid } from "./DiaryPhotoGrid";
@@ -32,6 +32,18 @@ export function DiaryEntry({ entry, onEdit, onDelete }: DiaryEntryProps) {
           <span className="rounded-lg bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
             {entry.category || "Other"}
           </span>
+          {entry.mood && (
+            <span className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700">
+              <Smile className="h-3 w-3" />
+              {entry.mood}
+            </span>
+          )}
+          {entry.is_completed_activity && (
+            <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-700">
+              <CheckCircle2 className="h-3 w-3" />
+              Completed
+            </span>
+          )}
           {entry.rating !== null && entry.rating !== undefined && (
             <span className="inline-flex items-center gap-1 rounded-lg bg-amber-50 px-2 py-0.5 text-xs font-semibold text-amber-800">
               <Star className="h-3 w-3 fill-amber-400 text-amber-400" />

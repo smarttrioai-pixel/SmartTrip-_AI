@@ -39,3 +39,11 @@ export function useDeleteTrip() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: TRIPS_QUERY_KEY }),
   });
 }
+
+export function useDuplicateTrip() {
+  const queryClient = useQueryClient();
+  return useMutation<Trip, ApiError, string>({
+    mutationFn: (tripId) => tripApi.duplicate(tripId),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: TRIPS_QUERY_KEY }),
+  });
+}

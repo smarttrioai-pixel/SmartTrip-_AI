@@ -39,6 +39,10 @@ class CreateDiaryEntryRequest(BaseModel):
     description: str = Field(default="", max_length=4000)
     photos: list[PhotoRecordInput] = Field(default_factory=list, max_length=12)
     rating: int | None = Field(default=None, ge=1, le=5)
+    mood: str | None = Field(default=None, max_length=40)
+    lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    lon: float | None = Field(default=None, ge=-180.0, le=180.0)
+    is_completed_activity: bool = False
     # Backward compatibility for legacy clients sending {date, data}
     data: dict[str, Any] | None = None
 
@@ -52,6 +56,10 @@ class UpdateDiaryEntryRequest(BaseModel):
     description: str | None = Field(default=None, max_length=4000)
     photos: list[PhotoRecordInput] | None = Field(default=None, max_length=12)
     rating: int | None = Field(default=None, ge=1, le=5)
+    mood: str | None = Field(default=None, max_length=40)
+    lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    lon: float | None = Field(default=None, ge=-180.0, le=180.0)
+    is_completed_activity: bool | None = None
     clear_rating: bool = False
 
 
@@ -143,6 +151,10 @@ async def create_entry(
             "description": request.description,
             "photos": [p.model_dump() for p in request.photos],
             "rating": request.rating,
+            "mood": request.mood,
+            "lat": request.lat,
+            "lon": request.lon,
+            "is_completed_activity": request.is_completed_activity,
         }
         return await diary_service.create_entry(trip_id, current_user.id, payload)
     if request.data:

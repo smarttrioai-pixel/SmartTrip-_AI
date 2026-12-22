@@ -6,6 +6,8 @@ import {
   AlertCircle,
   BookOpen,
   CalendarDays,
+  Camera,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Compass,
@@ -21,7 +23,9 @@ import {
   DiaryEntryFormModal,
   type DiaryEntryInitialDraft,
 } from "@/features/diary/components/DiaryEntryFormModal";
+import { DiaryPhotoGrid } from "@/features/diary/components/DiaryPhotoGrid";
 import { DiaryStats } from "@/features/diary/components/DiaryStats";
+import { DiaryVisitedMap } from "@/features/diary/components/DiaryVisitedMap";
 import { TripStory } from "@/features/diary/components/TripStory";
 import { diaryApi } from "@/features/diary/data/diaryApi";
 import type { DiaryEntry as DiaryEntryType, DiaryTripOption } from "@/features/diary/domain/types";
@@ -121,6 +125,22 @@ export default function TravelDiaryPage() {
     });
     return Array.from(groups.entries()).sort(([a], [b]) => a.localeCompare(b));
   }, [entries]);
+
+  const completedActivityKeys = useMemo(() => {
+    const keys = new Set<string>();
+    entries.forEach((e) => {
+      if (e.is_completed_activity || e.place_name || e.title) {
+        if (e.title) keys.add(e.title.trim().toLowerCase());
+        if (e.place_name) keys.add(e.place_name.trim().toLowerCase());
+      }
+    });
+    return keys;
+  }, [entries]);
+
+  const allEntryPhotos = useMemo(
+    () => entries.flatMap((e) => e.photos || []),
+    [entries]
+  );
 
   const handleOpenNewEntry = (draft?: DiaryEntryInitialDraft) => {
     setEditingEntry(null);
@@ -345,26 +365,43 @@ export default function TravelDiaryPage() {
                           Day {day.day_number} ({dayDate}) — {day.title || activeTrip.destination}
                         </p>
                         <div className="flex flex-wrap gap-1.5">
-                          {(day.activities || []).map((act, aIdx) => (
-                            <button
-                              key={act.id || aIdx}
-                              type="button"
-                              onClick={() =>
-                                handleOpenNewEntry({
-                                  title: act.title,
-                                  date: dayDate,
-                                  time: act.time || "",
-                                  place_name: act.title,
-                                  category: mapActivityCategoryToDiary(act.display_category || act.category),
-                                  description: act.description || "",
-                                })
-                              }
-                              className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-[11px] font-medium text-slate-700 transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
-                            >
-                              <Plus className="h-3 w-3 text-emerald-600" />
-                              <span>{act.title}</span>
-                            </button>
-                          ))}
+                          {(day.activities || []).map((act, aIdx) => {
+                            const isLogged = completedActivityKeys.has(act.title.trim().toLowerCase());
+                            return (
+                              <button
+                                key={act.id || aIdx}
+                                type="button"
+                                onClick={() =>
+                                  handleOpenNewEntry({
+                                    title: act.title,
+                                    date: dayDate,
+                                    time: act.time || "",
+                                    place_name: act.title,
+                                    category: mapActivityCategoryToDiary(act.display_category || act.category),
+                                    description: act.description || "",
+                                    is_completed_activity: true,
+                                  })
+                                }
+                                className={
+                                  isLogged
+                                    ? "inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-[11px] font-semibold text-emerald-800 transition hover:bg-emerald-100"
+                                    : "inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-[11px] font-medium text-slate-700 transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
+                                }
+                              >
+                                {isLogged ? (
+                                  <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+                                ) : (
+                                  <Plus className="h-3 w-3 text-emerald-600" />
+                                )}
+                                <span>{act.title}</span>
+                                {isLogged && (
+                                  <span className="ml-0.5 text-[9px] uppercase tracking-wide text-emerald-700">
+                                    Logged
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
                     );
@@ -451,6 +488,27 @@ export default function TravelDiaryPage() {
               </div>
             )}
           </section>
+
+          {/* Trip Photo Gallery (all uploaded photos across entries) */}
+          {!isEntriesLoading && allEntryPhotos.length > 0 && (
+            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Camera className="h-4 w-4 text-emerald-600" />
+                  <h2 className="text-sm font-bold text-slate-900">Trip Photo Gallery</h2>
+                  <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+                    {allEntryPhotos.length} {allEntryPhotos.length === 1 ? "photo" : "photos"}
+                  </span>
+                </div>
+              </div>
+              <DiaryPhotoGrid photos={allEntryPhotos} />
+            </section>
+          )}
+
+          {/* Visited Places Map (real coordinates or runtime geocoded entry places) */}
+          {!isEntriesLoading && entries.length > 0 && (
+            <DiaryVisitedMap entries={entries} destination={activeTrip.destination} />
+          )}
 
           {/* Optional AI Trip Story (shown when entries exist) */}
           {!isEntriesLoading && entries.length > 0 && (

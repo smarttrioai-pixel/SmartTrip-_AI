@@ -459,6 +459,25 @@ class MemoryEngine:
         )
         await self._memory.save_longterm(longterm)
 
+    async def update_preference(self, user_id: str, preference_id: str, source_text: str) -> bool:
+        longterm = await self._memory.get_longterm(user_id)
+        target = next((p for p in longterm.embeddings if p.id == preference_id), None)
+        if target is None:
+            return False
+        target.source_text = source_text.strip()
+        target.vector = await embed_text(target.source_text)
+        await self._memory.save_longterm(longterm)
+        return True
+
+    async def delete_preference(self, user_id: str, preference_id: str) -> bool:
+        longterm = await self._memory.get_longterm(user_id)
+        before = len(longterm.embeddings)
+        longterm.embeddings = [p for p in longterm.embeddings if p.id != preference_id]
+        if len(longterm.embeddings) == before:
+            return False
+        await self._memory.save_longterm(longterm)
+        return True
+
     async def run_promotion(self, user_id: str) -> list[InferredPreference]:
         behavioral = await self._memory.get_behavioral(user_id)
         recent = behavioral.recent_events[-PROMOTION_LOOKBACK_EVENTS:]

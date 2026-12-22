@@ -74,4 +74,22 @@ export const profileApi = {
     const { data } = await apiClient.put<ProfileDto>("/profile/preferences", toPreferencesDto(preferences));
     return toProfile(data);
   },
+
+  async exportPersonalData(): Promise<void> {
+    const { data } = await apiClient.get<Blob>("/profile/export", {
+      responseType: "blob",
+    });
+    const url = URL.createObjectURL(data);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "smarttrip-personal-data.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  async deleteAccount(): Promise<void> {
+    await apiClient.delete("/profile");
+  },
 };

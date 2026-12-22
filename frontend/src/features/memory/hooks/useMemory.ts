@@ -23,6 +23,23 @@ export function useSavePreference() {
   });
 }
 
+export function useUpdatePreference() {
+  const queryClient = useQueryClient();
+  return useMutation<void, ApiError, { preferenceId: string; sourceText: string }>({
+    mutationFn: ({ preferenceId, sourceText }) =>
+      memoryApi.updatePreference(preferenceId, sourceText),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: MEMORY_QUERY_KEY }),
+  });
+}
+
+export function useDeletePreference() {
+  const queryClient = useQueryClient();
+  return useMutation<void, ApiError, string>({
+    mutationFn: memoryApi.deletePreference,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: MEMORY_QUERY_KEY }),
+  });
+}
+
 export function useRejectInference() {
   const queryClient = useQueryClient();
   return useMutation<void, ApiError, string>({

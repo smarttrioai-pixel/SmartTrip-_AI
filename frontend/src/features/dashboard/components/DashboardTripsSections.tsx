@@ -274,6 +274,94 @@ export function DashboardTripsSections({
           </div>
         )}
       </section>
+
+      {/* Recently Explored Destinations & Recent Activities (only shown when real records exist) */}
+      {!isLoading && !isError && (trips?.length ?? 0) > 0 && (() => {
+        const distinctDestinations = Array.from(
+          new Map(
+            (trips ?? []).map((t) => [t.destination.trim().toLowerCase(), t])
+          ).values()
+        ).slice(0, 6);
+
+        const recentActivities = (trips ?? [])
+          .flatMap((t) =>
+            (t.days ?? []).flatMap((d) =>
+              (d.activities ?? []).map((a, idx) => ({
+                key: `${t.id}-${d.dayNumber}-${idx}`,
+                title: a.title,
+                category: a.displayCategory || a.category || "Activity",
+                destination: t.destination,
+                dayNumber: d.dayNumber,
+                time: a.time,
+                tripId: t.id,
+              }))
+            )
+          )
+          .slice(0, 4);
+
+        if (distinctDestinations.length === 0 && recentActivities.length === 0) return null;
+
+        return (
+          <div className="grid gap-6 lg:grid-cols-12">
+            {distinctDestinations.length > 0 && (
+              <section
+                aria-label="Recently explored destinations"
+                className="rounded-2xl border border-ink-100 bg-white p-5 shadow-card dark:border-ink-700 dark:bg-ink-800/80 lg:col-span-5"
+              >
+                <h2 className="font-display text-base font-semibold text-ink-900 dark:text-white">
+                  Recently Explored Destinations
+                </h2>
+                <p className="mt-0.5 text-xs text-ink-400">
+                  From your saved and generated trips
+                </p>
+                <div className="mt-4 flex flex-wrap gap-2">
+                  {distinctDestinations.map((t) => (
+                    <Link
+                      key={t.id}
+                      href={`/trip-planner?destination=${encodeURIComponent(t.destination)}`}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-ink-100 bg-ink-50/70 px-3 py-1.5 text-xs font-medium text-ink-800 transition-colors hover:border-brand-300 hover:bg-brand-50 hover:text-brand-700 dark:border-ink-700 dark:bg-ink-900 dark:text-ink-200"
+                    >
+                      <MapPin className="h-3.5 w-3.5 text-brand-500" aria-hidden="true" />
+                      <span>{t.destination}</span>
+                    </Link>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {recentActivities.length > 0 && (
+              <section
+                aria-label="Recent itinerary activities"
+                className="rounded-2xl border border-ink-100 bg-white p-5 shadow-card dark:border-ink-700 dark:bg-ink-800/80 lg:col-span-7"
+              >
+                <h2 className="font-display text-base font-semibold text-ink-900 dark:text-white">
+                  Recent Activities
+                </h2>
+                <p className="mt-0.5 text-xs text-ink-400">
+                  Latest scheduled stops across your itineraries
+                </p>
+                <div className="mt-4 grid gap-2 sm:grid-cols-2">
+                  {recentActivities.map((act) => (
+                    <Link
+                      key={act.key}
+                      href={`/saved-trips?tripId=${encodeURIComponent(act.tripId)}`}
+                      className="flex flex-col justify-between rounded-xl border border-ink-100 bg-ink-50/50 px-3.5 py-2.5 transition-colors hover:border-brand-300 dark:border-ink-700 dark:bg-ink-900/50"
+                    >
+                      <p className="truncate text-xs font-semibold text-ink-900 dark:text-white">
+                        {act.title}
+                      </p>
+                      <p className="mt-1 truncate text-[11px] text-ink-400">
+                        {act.destination} · Day {act.dayNumber}
+                        {act.time ? ` · ${act.time}` : ""}
+                      </p>
+                    </Link>
+                  ))}
+                </div>
+              </section>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }
