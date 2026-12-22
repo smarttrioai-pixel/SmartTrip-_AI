@@ -80,21 +80,55 @@ interface RetryableConfig extends InternalAxiosRequestConfig {
 //     (which is disabled while the request is in-flight via isPending).
 //
 // The previous MAX_RETRIES=2 logic has been removed entirely.
+interface FastApiValidationIssue {
+  loc?: Array<string | number>;
+  msg?: string;
+}
+
+function formatFastApiDetail(
+  detail: string | Record<string, string[]> | FastApiValidationIssue[] | undefined,
+  fallback: string
+): { message: string; fieldErrors?: Record<string, string[]> } {
+  if (typeof detail === "string" && detail.trim()) {
+    return { message: detail };
+  }
+  if (Array.isArray(detail) && detail.length > 0) {
+    const fieldErrors: Record<string, string[]> = {};
+    const messages: string[] = [];
+    for (const issue of detail) {
+      const cleaned = (issue.msg ?? "").replace(/^Value error,\s*/i, "").trim();
+      if (!cleaned) continue;
+      messages.push(cleaned);
+      const lastLoc = issue.loc?.[issue.loc.length - 1];
+      if (typeof lastLoc === "string") {
+        fieldErrors[lastLoc] = [...(fieldErrors[lastLoc] ?? []), cleaned];
+      }
+    }
+    return {
+      message: messages[0] ?? fallback,
+      fieldErrors: Object.keys(fieldErrors).length > 0 ? fieldErrors : undefined,
+    };
+  }
+  if (typeof detail === "object" && detail !== null) {
+    return { message: fallback, fieldErrors: detail as Record<string, string[]> };
+  }
+  return { message: fallback };
+}
+
 apiClient.interceptors.response.use(
   (response) => response,
-  async (error: AxiosError<{ detail?: string | Record<string, string[]> }>) => {
+  async (
+    error: AxiosError<{ detail?: string | Record<string, string[]> | FastApiValidationIssue[] }>
+  ) => {
+    const fallbackMessage =
+      error.code === "ECONNABORTED" || error.message?.includes("timeout")
+        ? "The request timed out. The AI is taking longer than expected — please try again."
+        : "Something went wrong. Please try again.";
+    const parsed = formatFastApiDetail(error.response?.data?.detail, fallbackMessage);
     const normalized: ApiError = {
       status: error.response?.status ?? 0,
-      message:
-        typeof error.response?.data?.detail === "string"
-          ? error.response.data.detail
-          : error.code === "ECONNABORTED" || error.message?.includes("timeout")
-          ? "The request timed out. The AI is taking longer than expected — please try again."
-          : "Something went wrong. Please try again.",
-      fieldErrors:
-        typeof error.response?.data?.detail === "object"
-          ? (error.response.data.detail as Record<string, string[]>)
-          : undefined,
+      message: parsed.message,
+      fieldErrors: parsed.fieldErrors,
     };
 
     if (process.env.NODE_ENV !== "production") {

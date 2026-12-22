@@ -5,6 +5,8 @@ import {
   GoogleAuthProvider,
   createUserWithEmailAndPassword,
   getAuth,
+  reload,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -17,28 +19,129 @@ import type { ApiError } from "@/core/api/apiClient";
 import { firebaseApp } from "@/core/config/firebase";
 import { authApi } from "@/features/authentication/data/authApi";
 import { toApiError } from "@/features/authentication/domain/firebaseErrors";
+import type { LoginPayload, SignupPayload, User } from "@/features/authentication/domain/types";
 import { useAuthStore } from "@/features/authentication/store/authStore";
-import type { LoginPayload, SignupPayload } from "@/features/authentication/domain/types";
 
 const auth = () => getAuth(firebaseApp);
 
-/** Email/password signup via Firebase, then syncs the display name to our Firestore profile. */
+export interface SignupResult {
+  user: User;
+  verificationEmailSent: boolean;
+}
+
+async function syncProfileWithRetry(fullName: string): Promise<User> {
+  try {
+    return await authApi.syncProfile(fullName);
+  } catch (firstErr) {
+    // Brief single retry in case Firebase token issuance lags right after account creation.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    try {
+      return await authApi.syncProfile(fullName);
+    } catch {
+      throw firstErr;
+    }
+  }
+}
+
+/**
+ * Email/password signup via backend pre-validation + Firebase Auth + Firestore profile sync
+ * + Firebase verification email dispatch.
+ */
 export function useSignup() {
   const setUser = useAuthStore((s) => s.setUser);
-  const router = useRouter();
+  const queryClient = useQueryClient();
 
-  return useMutation<void, ApiError, SignupPayload>({
+  return useMutation<SignupResult, ApiError, SignupPayload>({
     mutationFn: async (payload) => {
       try {
-        const credential = await createUserWithEmailAndPassword(auth(), payload.email, payload.password);
-        await updateFirebaseProfile(credential.user, { displayName: payload.fullName });
-        const user = await authApi.syncProfile(payload.fullName);
+        const validated = await authApi.validateRegistration(payload);
+        const credential = await createUserWithEmailAndPassword(
+          auth(),
+          validated.normalizedEmail,
+          payload.password
+        );
+
+        let user: User;
+        try {
+          await updateFirebaseProfile(credential.user, {
+            displayName: validated.normalizedFullName,
+          });
+          await credential.user.getIdToken(true);
+          user = await syncProfileWithRetry(validated.normalizedFullName);
+        } catch (syncError) {
+          // Avoid leaving an orphaned Firebase Auth user without a Firestore profile.
+          await credential.user.delete().catch(() => undefined);
+          throw syncError;
+        }
+
+        let verificationEmailSent = true;
+        try {
+          await sendEmailVerification(credential.user);
+        } catch {
+          verificationEmailSent = false;
+        }
+
         setUser(user);
+        queryClient.setQueryData(["profile"], user);
+        return { user, verificationEmailSent };
       } catch (error) {
         throw toApiError(error);
       }
     },
-    onSuccess: () => router.replace("/home"),
+  });
+}
+
+/** Resends the Firebase email verification link for the currently signed-in user. */
+export function useResendVerification() {
+  const setUser = useAuthStore((s) => s.setUser);
+  const queryClient = useQueryClient();
+
+  return useMutation<{ alreadyVerified: boolean }, ApiError, void>({
+    mutationFn: async () => {
+      const currentUser = auth().currentUser;
+      if (!currentUser) {
+        throw { status: 401, message: "Please log in again to resend your verification email." } satisfies ApiError;
+      }
+      try {
+        await reload(currentUser);
+        if (currentUser.emailVerified) {
+          await currentUser.getIdToken(true);
+          const refreshed = await authApi.syncProfile();
+          setUser(refreshed);
+          queryClient.setQueryData(["profile"], refreshed);
+          return { alreadyVerified: true };
+        }
+        await sendEmailVerification(currentUser);
+        return { alreadyVerified: false };
+      } catch (error) {
+        throw toApiError(error);
+      }
+    },
+  });
+}
+
+/** Reloads Firebase user state and refreshes the backend verification status. */
+export function useRefreshVerification() {
+  const setUser = useAuthStore((s) => s.setUser);
+  const queryClient = useQueryClient();
+
+  return useMutation<User, ApiError, void>({
+    mutationFn: async () => {
+      const currentUser = auth().currentUser;
+      if (!currentUser) {
+        throw { status: 401, message: "Please log in again to check your verification status." } satisfies ApiError;
+      }
+      try {
+        await reload(currentUser);
+        await currentUser.getIdToken(true);
+        const refreshed = await authApi.syncProfile();
+        setUser(refreshed);
+        queryClient.setQueryData(["profile"], refreshed);
+        return refreshed;
+      } catch (error) {
+        throw toApiError(error);
+      }
+    },
   });
 }
 
@@ -50,7 +153,7 @@ export function useLogin() {
   return useMutation<void, ApiError, LoginPayload>({
     mutationFn: async (payload) => {
       try {
-        await signInWithEmailAndPassword(auth(), payload.email, payload.password);
+        await signInWithEmailAndPassword(auth(), payload.email.trim().toLowerCase(), payload.password);
         const user = await authApi.syncProfile();
         setUser(user);
       } catch (error) {
@@ -85,7 +188,7 @@ export function useForgotPassword() {
   return useMutation<void, ApiError, string>({
     mutationFn: async (email) => {
       try {
-        await sendPasswordResetEmail(auth(), email);
+        await sendPasswordResetEmail(auth(), email.trim().toLowerCase());
       } catch (error) {
         throw toApiError(error);
       }

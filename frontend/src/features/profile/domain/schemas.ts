@@ -1,7 +1,9 @@
 import { z } from "zod";
 
+import { fullNameSchema } from "@/features/authentication/domain/schemas";
+
 export const profileDetailsSchema = z.object({
-  fullName: z.string().min(2, "Enter your full name").max(255),
+  fullName: fullNameSchema,
 });
 export type ProfileDetailsFormValues = z.infer<typeof profileDetailsSchema>;
 

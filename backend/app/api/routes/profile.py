@@ -20,6 +20,7 @@ def _to_response(user) -> ProfileResponse:
         email=user.email,
         full_name=user.full_name,
         is_email_verified=user.is_email_verified,
+        profile_completed=getattr(user, "profile_completed", bool(user.full_name)),
         preferences=UserPreferencesSchema(**user.preferences.to_dict()),
     )
 
@@ -33,11 +34,14 @@ async def sync_profile(
     """
     Called once by the frontend immediately after Firebase signup/login.
     `CurrentUser` already lazily created the Firestore doc if it didn't
-    exist; this just applies the display name from the signup form, since
-    that may not yet be reflected in the Firebase Auth token's `name` claim.
+    exist; this applies the validated display name from the signup form and
+    keeps email verification synchronized with Firebase Auth claims.
     """
     if payload.full_name and payload.full_name != current_user.full_name:
-        current_user = await user_repository.update_profile(current_user.id, full_name=payload.full_name)
+        current_user = await user_repository.update_profile(
+            current_user.id,
+            full_name=payload.full_name,
+        )
     return _to_response(current_user)
 
 

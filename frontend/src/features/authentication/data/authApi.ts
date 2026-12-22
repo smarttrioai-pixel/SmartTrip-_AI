@@ -9,6 +9,18 @@ interface ProfileDto {
   is_email_verified: boolean;
 }
 
+interface ValidateRegistrationDto {
+  valid: boolean;
+  normalized_full_name: string;
+  normalized_email: string;
+}
+
+export interface ValidateRegistrationResult {
+  valid: boolean;
+  normalizedFullName: string;
+  normalizedEmail: string;
+}
+
 function toUser(dto: ProfileDto): User {
   return {
     id: dto.id,
@@ -20,10 +32,34 @@ function toUser(dto: ProfileDto): User {
 
 export const authApi = {
   /**
+   * Server-side pre-validation of registration fields and duplicate email check
+   * before calling Firebase createUserWithEmailAndPassword.
+   */
+  async validateRegistration(payload: {
+    fullName: string;
+    email: string;
+    password: string;
+    confirmPassword?: string;
+  }): Promise<ValidateRegistrationResult> {
+    const body: Record<string, string> = {
+      full_name: payload.fullName,
+      email: payload.email,
+      password: payload.password,
+    };
+    if (payload.confirmPassword !== undefined) {
+      body.confirm_password = payload.confirmPassword;
+    }
+    const { data } = await apiClient.post<ValidateRegistrationDto>("/auth/validate-registration", body);
+    return {
+      valid: data.valid,
+      normalizedFullName: data.normalized_full_name,
+      normalizedEmail: data.normalized_email,
+    };
+  },
+
+  /**
    * Called once right after Firebase signup/login succeeds. Ensures the
-   * Firestore profile doc exists (the backend also lazily creates it on any
-   * authenticated request, but this call applies the chosen display name
-   * immediately rather than waiting on Firebase's own `name` claim to catch up).
+   * Firestore profile doc exists and applies the validated display name.
    */
   async syncProfile(fullName?: string): Promise<User> {
     const { data } = await apiClient.post<ProfileDto>(

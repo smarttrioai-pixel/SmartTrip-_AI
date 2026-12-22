@@ -32,7 +32,15 @@ class UserRepository:
         full_name: str,
         is_email_verified: bool = False,
     ) -> User:
-        user = User(id=uid, email=email, full_name=full_name, is_email_verified=is_email_verified)
+        normalized_email = email.strip().lower()
+        cleaned_name = full_name.strip()
+        user = User(
+            id=uid,
+            email=normalized_email,
+            full_name=cleaned_name,
+            is_email_verified=is_email_verified,
+            profile_completed=bool(cleaned_name),
+        )
         await self._collection.document(uid).set(user.to_dict())
         return user
 
@@ -42,8 +50,28 @@ class UserRepository:
         )
         return await self.get_by_id(user_id)  # type: ignore[return-value]
 
-    async def update_profile(self, user_id: str, *, full_name: str) -> User:
+    async def update_profile(
+        self,
+        user_id: str,
+        *,
+        full_name: str,
+        is_email_verified: bool | None = None,
+    ) -> User:
+        updates: dict = {
+            "full_name": full_name.strip(),
+            "profile_completed": bool(full_name.strip()),
+            "updated_at": datetime.now(timezone.utc),
+        }
+        if is_email_verified is not None:
+            updates["is_email_verified"] = is_email_verified
+        await self._collection.document(user_id).update(updates)
+        return await self.get_by_id(user_id)  # type: ignore[return-value]
+
+    async def update_email_verified(self, user_id: str, *, is_email_verified: bool) -> User:
         await self._collection.document(user_id).update(
-            {"full_name": full_name, "updated_at": datetime.now(timezone.utc)}
+            {
+                "is_email_verified": is_email_verified,
+                "updated_at": datetime.now(timezone.utc),
+            }
         )
         return await self.get_by_id(user_id)  # type: ignore[return-value]

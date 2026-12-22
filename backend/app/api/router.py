@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from app.api.routes import (
     analytics,
+    auth,
     chat,
     diary,
     explore,
@@ -17,6 +18,7 @@ from app.core.config import get_settings
 _settings = get_settings()
 
 api_router = APIRouter()
+api_router.include_router(auth.router)
 api_router.include_router(profile.router)
 api_router.include_router(trips.router)
 api_router.include_router(chat.router)

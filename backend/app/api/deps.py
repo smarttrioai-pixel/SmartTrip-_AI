@@ -345,16 +345,26 @@ async def get_current_user(
     except InvalidFirebaseTokenError as exc:
         raise credentials_exception from exc
 
+    from app.core.validators import normalize_and_validate_email, sanitize_fallback_full_name
+
     uid = claims["uid"]
+    raw_email = claims.get("email", "")
+    try:
+        normalized_email = normalize_and_validate_email(raw_email) if raw_email else ""
+    except ValueError:
+        normalized_email = raw_email.strip().lower() if isinstance(raw_email, str) else ""
+    email_verified = bool(claims.get("email_verified", False))
+
     user = await user_repository.get_by_id(uid)
     if user is None:
-        email = claims.get("email", "")
         user = await user_repository.create(
             uid=uid,
-            email=email,
-            full_name=claims.get("name") or (email.split("@")[0] if email else "Traveler"),
-            is_email_verified=claims.get("email_verified", False),
+            email=normalized_email,
+            full_name=sanitize_fallback_full_name(claims.get("name"), normalized_email),
+            is_email_verified=email_verified,
         )
+    elif user.is_email_verified != email_verified and hasattr(user_repository, "update_email_verified"):
+        user = await user_repository.update_email_verified(uid, is_email_verified=email_verified)
     return user
 
 

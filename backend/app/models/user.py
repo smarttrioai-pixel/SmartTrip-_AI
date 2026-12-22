@@ -61,6 +61,7 @@ class User:
     full_name: str
     is_email_verified: bool = False
     is_active: bool = True
+    profile_completed: bool = True
     preferences: UserPreferences = field(default_factory=UserPreferences)
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
@@ -72,6 +73,7 @@ class User:
             "full_name": self.full_name,
             "is_email_verified": self.is_email_verified,
             "is_active": self.is_active,
+            "profile_completed": self.profile_completed,
             "preferences": self.preferences.to_dict(),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -79,12 +81,14 @@ class User:
 
     @staticmethod
     def from_snapshot(doc_id: str, data: dict) -> "User":
+        full_name = data.get("full_name", "")
         return User(
             id=doc_id,
             email=data["email"],
-            full_name=data["full_name"],
+            full_name=full_name,
             is_email_verified=data.get("is_email_verified", False),
             is_active=data.get("is_active", True),
+            profile_completed=data.get("profile_completed", bool(str(full_name).strip())),
             preferences=UserPreferences.from_dict(data.get("preferences")),
             created_at=data.get("created_at", datetime.now(timezone.utc)),
             updated_at=data.get("updated_at", datetime.now(timezone.utc)),
